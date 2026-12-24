@@ -1,0 +1,152 @@
+package runtime
+
+import (
+	"context"
+	"time"
+
+	"goforj.dev/env/v3"
+)
+
+// Timeouts holds app-level lifecycle timeout policy resolved once at startup.
+type Timeouts struct {
+	shutdownTimeout            time.Duration
+	schedulerSubprocessTimeout time.Duration
+	schedulerCommandTimeout    time.Duration
+}
+
+// TimeoutSetting describes one configured timeout alongside its effective bounded value.
+type TimeoutSetting struct {
+	Name       string
+	Configured time.Duration
+	Effective  time.Duration
+}
+
+// NewTimeouts resolves lifecycle timeout policy from env once at boot.
+func NewTimeouts() *Timeouts {
+	appTimeout := validTimeout(env.Get("APP_SHUTDOWN_TIMEOUT", 30*time.Second), 30*time.Second)
+	schedulerSubprocessTimeout := inheritedTimeout(env.Get("SCHEDULER_SUBPROCESS_SHUTDOWN_TIMEOUT", time.Duration(0)), appTimeout)
+	schedulerCommandTimeout := env.Get("SCHEDULER_COMMAND_TIMEOUT", 10*time.Minute)
+	return &Timeouts{
+		shutdownTimeout:            appTimeout,
+		schedulerSubprocessTimeout: schedulerSubprocessTimeout,
+		schedulerCommandTimeout:    schedulerCommandTimeout,
+	}
+}
+
+// ShutdownTimeout returns the default app shutdown budget.
+func (s *Timeouts) ShutdownTimeout() time.Duration {
+	return validTimeout(s.shutdownTimeout, 30*time.Second)
+}
+
+// ShutdownTimeoutFor bounds cleanup by a live execution deadline or grants app grace after execution expires.
+func (s *Timeouts) ShutdownTimeoutFor(ctx context.Context) time.Duration {
+	return shutdownTimeoutWithinContext(ctx, s.ShutdownTimeout())
+}
+
+// SchedulerSubprocessShutdownTimeout returns the shutdown budget for scheduler-owned subprocesses.
+func (s *Timeouts) SchedulerSubprocessShutdownTimeout() time.Duration {
+	return minTimeout(s.schedulerSubprocessTimeout, s.ShutdownTimeout())
+}
+
+// SchedulerSubprocessShutdownTimeoutFor bounds cleanup by a live execution deadline or grants subprocess grace after execution expires.
+func (s *Timeouts) SchedulerSubprocessShutdownTimeoutFor(ctx context.Context) time.Duration {
+	return shutdownTimeoutWithinContext(ctx, s.SchedulerSubprocessShutdownTimeout())
+}
+
+// SchedulerCommandTimeout returns the execution limit; non-positive values disable the command timeout.
+func (s *Timeouts) SchedulerCommandTimeout() time.Duration {
+	return s.schedulerCommandTimeout
+}
+
+// SchedulerCommandTimeoutFor returns the command execution budget constrained by ctx.
+func (s *Timeouts) SchedulerCommandTimeoutFor(ctx context.Context) time.Duration {
+	timeout := s.SchedulerCommandTimeout()
+	if timeout <= 0 {
+		return timeout
+	}
+	return timeoutWithinContext(ctx, timeout)
+}
+
+// Settings returns the startup timeout policy in environment-variable order.
+func (s *Timeouts) Settings() []TimeoutSetting {
+	settings := []TimeoutSetting{
+		{
+			Name:       "APP_SHUTDOWN_TIMEOUT",
+			Configured: s.ShutdownTimeout(),
+			Effective:  s.ShutdownTimeout(),
+		},
+		{
+			Name:       "SCHEDULER_SUBPROCESS_SHUTDOWN_TIMEOUT",
+			Configured: inheritedTimeout(s.schedulerSubprocessTimeout, s.ShutdownTimeout()),
+			Effective:  s.SchedulerSubprocessShutdownTimeout(),
+		},
+		{
+			Name:       "SCHEDULER_COMMAND_TIMEOUT",
+			Configured: s.SchedulerCommandTimeout(),
+			Effective:  s.SchedulerCommandTimeout(),
+		},
+	}
+	return settings
+}
+
+// CappedSettings returns configured child budgets that were shortened by their parent shutdown budget.
+func (s *Timeouts) CappedSettings() []TimeoutSetting {
+	settings := s.Settings()
+	capped := make([]TimeoutSetting, 0, len(settings))
+	for _, setting := range settings {
+		if setting.Effective < setting.Configured {
+			capped = append(capped, setting)
+		}
+	}
+	return capped
+}
+
+// validTimeout prevents malformed or non-positive configuration from creating an unusable deadline.
+func validTimeout(timeout, fallback time.Duration) time.Duration {
+	if timeout <= 0 {
+		return fallback
+	}
+	return timeout
+}
+
+// inheritedTimeout treats a missing, malformed, or non-positive child value as its parent budget.
+func inheritedTimeout(timeout, parent time.Duration) time.Duration {
+	if timeout <= 0 {
+		return parent
+	}
+	return timeout
+}
+
+// minTimeout keeps a configured child budget from extending its parent's advertised budget.
+func minTimeout(timeout, parent time.Duration) time.Duration {
+	timeout = inheritedTimeout(timeout, parent)
+	if timeout < parent {
+		return timeout
+	}
+	return parent
+}
+
+// timeoutWithinContext preserves an earlier parent deadline while allowing signal contexts without deadlines.
+func timeoutWithinContext(ctx context.Context, timeout time.Duration) time.Duration {
+	if ctx == nil {
+		return timeout
+	}
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return timeout
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return 0
+	}
+	return minTimeout(timeout, remaining)
+}
+
+// shutdownTimeoutWithinContext gives cleanup its configured grace after execution expires, while preserving a live parent deadline.
+func shutdownTimeoutWithinContext(ctx context.Context, timeout time.Duration) time.Duration {
+	remaining := timeoutWithinContext(ctx, timeout)
+	if remaining <= 0 {
+		return timeout
+	}
+	return remaining
+}

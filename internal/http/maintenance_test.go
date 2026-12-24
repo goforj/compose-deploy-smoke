@@ -1,0 +1,321 @@
+package http
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"example.com/mvpci/internal/inspects"
+	"example.com/mvpci/internal/logger"
+	"example.com/mvpci/internal/maintenance"
+	"example.com/mvpci/internal/runtime"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"goforj.dev/lighthouse"
+	"goforj.dev/web"
+)
+
+// TestMaintenanceModeServesBrowserAndAPIResponses verifies starter-kit navigation and API clients receive appropriate 503 representations.
+func TestMaintenanceModeServesBrowserAndAPIResponses(t *testing.T) {
+	t.Setenv("APP_ENV", "testing")
+	t.Setenv("APP_MAINTENANCE_ENABLED", "true")
+	t.Setenv("APP_NAME", `<Acme & Co>`)
+	t.Setenv("HTTP_ACCESS_LOG_ENABLED", "false")
+	server := newMaintenanceTestServer(t)
+
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	assert.Contains(t, recorder.Header().Get("Content-Type"), "text/html")
+	assert.Equal(t, "no-store, max-age=0", recorder.Header().Get("Cache-Control"))
+	assert.Contains(t, recorder.Body.String(), "We&rsquo;ll be right back")
+	assert.Contains(t, recorder.Body.String(), "&lt;Acme &amp; Co&gt;")
+	assert.NotContains(t, recorder.Body.String(), `<Acme & Co>`)
+
+	request = httptest.NewRequest(http.MethodGet, "/api/v1/hello", nil)
+	recorder = httptest.NewRecorder()
+	server.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	assert.Contains(t, recorder.Header().Get("Content-Type"), "application/json")
+	assert.JSONEq(t, `{"ok":false,"error":"service unavailable","maintenance":true}`, recorder.Body.String())
+}
+
+// TestMaintenanceModeHeadResponseOmitsBody verifies probes and clients can inspect availability without downloading the page.
+func TestMaintenanceModeHeadResponseOmitsBody(t *testing.T) {
+	t.Setenv("APP_ENV", "testing")
+	t.Setenv("APP_MAINTENANCE_ENABLED", "true")
+	t.Setenv("HTTP_ACCESS_LOG_ENABLED", "false")
+	server := newMaintenanceTestServer(t)
+
+	request := httptest.NewRequest(http.MethodHead, "/", nil)
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	assert.Empty(t, recorder.Body.String())
+}
+
+// TestMaintenanceModeGatesCORSPreflight verifies CORS cannot answer application traffic before maintenance admission.
+func TestMaintenanceModeGatesCORSPreflight(t *testing.T) {
+	t.Setenv("APP_ENV", "testing")
+	t.Setenv("APP_MAINTENANCE_ENABLED", "true")
+	t.Setenv("HTTP_ACCESS_LOG_ENABLED", "false")
+	server := newMaintenanceTestServer(t)
+
+	request := httptest.NewRequest(http.MethodOptions, "/api/v1/hello", nil)
+	request.Header.Set("Origin", "https://example.com")
+	request.Header.Set("Access-Control-Request-Method", http.MethodGet)
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	assert.Contains(t, recorder.Header().Get("Content-Type"), "application/json")
+}
+
+// TestMaintenanceModeKeepsOperationalRoutesReachable verifies planned maintenance does not masquerade as process failure.
+func TestMaintenanceModeKeepsOperationalRoutesReachable(t *testing.T) {
+	t.Setenv("LIGHTHOUSE_ALLOW_REMOTE", "true")
+	t.Setenv("APP_ENV", "testing")
+	t.Setenv("APP_MAINTENANCE_ENABLED", "true")
+	t.Setenv("HTTP_ACCESS_LOG_ENABLED", "false")
+	server := newMaintenanceTestServer(t)
+
+	checks := []struct {
+		path   string
+		status int
+	}{
+		{path: "/-/health", status: http.StatusOK},
+		{path: "/-/ready", status: http.StatusOK},
+		{path: "/lighthouse", status: http.StatusOK},
+	}
+	for _, check := range checks {
+		methods := []string{http.MethodGet}
+		if check.path == "/-/health" || check.path == "/-/ready" || check.path == "/metrics" {
+			methods = append(methods, http.MethodHead)
+		}
+		for _, method := range methods {
+			t.Run(method+strings.ReplaceAll(check.path, "/", "_"), func(t *testing.T) {
+				request := httptest.NewRequest(method, check.path, nil)
+				recorder := httptest.NewRecorder()
+				server.ServeHTTP(recorder, request)
+				assert.Equal(t, check.status, recorder.Code)
+				if method == http.MethodHead {
+					assert.Empty(t, recorder.Body.String())
+				}
+			})
+		}
+	}
+}
+
+// TestMaintenanceModeRejectsOperationalLookalikes verifies only mounted framework surfaces bypass the application gate.
+func TestMaintenanceModeRejectsOperationalLookalikes(t *testing.T) {
+	t.Setenv("APP_ENV", "testing")
+	t.Setenv("APP_MAINTENANCE_ENABLED", "true")
+	t.Setenv("LIGHTHOUSE_ENABLED", "false")
+	t.Setenv("HTTP_ACCESS_LOG_ENABLED", "false")
+	groups := []web.RouteGroup{
+		web.NewRouteGroup("/lighthouse", []web.Route{
+			web.NewRoute(http.MethodGet, "/webhook", func(r web.Context) error {
+				return r.NoContent(http.StatusNoContent)
+			}),
+		}),
+		web.NewRouteGroup("", []web.Route{
+			web.NewRoute(http.MethodGet, "/metrics", func(r web.Context) error {
+				return r.NoContent(http.StatusNoContent)
+			}),
+		}),
+	}
+	server := newMaintenanceTestServerWithGroups(t, groups, nil)
+
+	for _, request := range []*http.Request{
+		httptest.NewRequest(http.MethodGet, "/lighthouse/webhook", nil),
+		httptest.NewRequest(http.MethodPost, "/-/ready", nil),
+		httptest.NewRequest(http.MethodPost, "/metrics", nil),
+		httptest.NewRequest(http.MethodGet, "/metrics", nil),
+	} {
+		recorder := httptest.NewRecorder()
+		server.ServeHTTP(recorder, request)
+		assert.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+	}
+
+	t.Setenv("LIGHTHOUSE_ENABLED", "true")
+	server = newMaintenanceTestServerWithGroups(t, groups, lighthouse.NewHub())
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/lighthouse/webhook", nil))
+	assert.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+}
+
+// TestMaintenanceModeDisabledPreservesApplicationTraffic verifies the default environment adds no availability gate.
+func TestMaintenanceModeDisabledPreservesApplicationTraffic(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("APP_ENV", "testing")
+	t.Setenv("APP_MAINTENANCE_ENABLED", "false")
+	t.Setenv("HTTP_ACCESS_LOG_ENABLED", "false")
+	t.Setenv("FORJ_APP", "app")
+	server := newMaintenanceTestServer(t)
+
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/hello", nil)
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusNoContent, recorder.Code)
+
+	setTestMaintenance(t, server, "enable", http.StatusOK)
+	request = httptest.NewRequest(http.MethodGet, "/api/v1/hello", nil)
+	recorder = httptest.NewRecorder()
+	server.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+
+	setTestMaintenance(t, server, "disable", http.StatusOK)
+	request = httptest.NewRequest(http.MethodGet, "/api/v1/hello", nil)
+	recorder = httptest.NewRecorder()
+	server.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusNoContent, recorder.Code)
+}
+
+// TestMaintenanceControlRequiresDiagnosticToken prevents unauthenticated callers from changing availability.
+func TestMaintenanceControlRequiresDiagnosticToken(t *testing.T) {
+	t.Setenv("APP_MAINTENANCE_ENABLED", "false")
+	server := newMaintenanceTestServer(t)
+	request := httptest.NewRequest(http.MethodPost, "/-/maintenance/enable", nil)
+	request.RemoteAddr = "127.0.0.1:32100"
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusUnauthorized, recorder.Code)
+
+	applicationRequest := httptest.NewRequest(http.MethodGet, "/api/v1/hello", nil)
+	applicationRecorder := httptest.NewRecorder()
+	server.ServeHTTP(applicationRecorder, applicationRequest)
+	require.Equal(t, http.StatusNoContent, applicationRecorder.Code)
+}
+
+// TestMaintenanceControlHidesFromNonLoopbackCallers keeps the control plane indistinguishable from an absent route.
+func TestMaintenanceControlHidesFromNonLoopbackCallers(t *testing.T) {
+	t.Setenv("APP_MAINTENANCE_ENABLED", "false")
+	server := newMaintenanceTestServer(t)
+	for _, method := range []string{http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPost, http.MethodPut, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			request := httptest.NewRequest(method, "/-/maintenance/enable", nil)
+			request.RemoteAddr = "192.0.2.10:32100"
+			request.Header.Set("Authorization", "Bearer maintenance-test-token")
+			recorder := httptest.NewRecorder()
+			server.ServeHTTP(recorder, request)
+			require.Equal(t, http.StatusNotFound, recorder.Code)
+			require.Empty(t, recorder.Body.String())
+		})
+	}
+}
+
+// TestMaintenanceControlDoesNotBypassMaintenanceForNonLoopbackCallers prevents the hidden route from revealing itself while traffic is gated.
+func TestMaintenanceControlDoesNotBypassMaintenanceForNonLoopbackCallers(t *testing.T) {
+	t.Setenv("APP_MAINTENANCE_ENABLED", "true")
+	server := newMaintenanceTestServer(t)
+	request := httptest.NewRequest(http.MethodPost, "/-/maintenance/disable", nil)
+	request.RemoteAddr = "192.0.2.10:32100"
+	request.Header.Set("Authorization", "Bearer maintenance-test-token")
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusNotFound, recorder.Code)
+	require.Empty(t, recorder.Body.String())
+}
+
+// TestMaintenanceDisableCannotOverrideEnvironmentPolicy keeps deployment ownership authoritative.
+func TestMaintenanceDisableCannotOverrideEnvironmentPolicy(t *testing.T) {
+	t.Setenv("APP_MAINTENANCE_ENABLED", "true")
+	server := newMaintenanceTestServer(t)
+	setTestMaintenance(t, server, "disable", http.StatusConflict)
+
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/hello", nil)
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+}
+
+// TestMaintenanceModeLetsInflightRequestsFinish verifies enabling maintenance gates admission without canceling accepted work.
+func TestMaintenanceModeLetsInflightRequestsFinish(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("APP_ENV", "testing")
+	t.Setenv("APP_MAINTENANCE_ENABLED", "false")
+	t.Setenv("HTTP_ACCESS_LOG_ENABLED", "false")
+	t.Setenv("FORJ_APP", "app")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	groups := []web.RouteGroup{
+		web.NewRouteGroup("/api/v1", []web.Route{
+			web.NewRoute(http.MethodGet, "/blocking", func(r web.Context) error {
+				close(started)
+				<-release
+				return r.NoContent(http.StatusNoContent)
+			}),
+		}),
+	}
+	server := newMaintenanceTestServerWithGroups(t, groups, lighthouse.NewHub())
+	result := make(chan int, 1)
+	go func() {
+		recorder := httptest.NewRecorder()
+		server.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/blocking", nil))
+		result <- recorder.Code
+	}()
+	<-started
+	setTestMaintenance(t, server, "enable", http.StatusOK)
+	close(release)
+	assert.Equal(t, http.StatusNoContent, <-result)
+
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/v1/blocking", nil))
+	assert.Equal(t, http.StatusServiceUnavailable, recorder.Code)
+}
+
+// newMaintenanceTestServer builds the real adapter pipeline so middleware order and route bypasses remain covered.
+func newMaintenanceTestServer(t *testing.T) http.Handler {
+	t.Helper()
+	groups := []web.RouteGroup{
+		web.NewRouteGroup("/api/v1", []web.Route{
+			web.NewRoute(http.MethodGet, "/hello", func(r web.Context) error {
+				return r.NoContent(http.StatusNoContent)
+			}),
+		}),
+	}
+	return newMaintenanceTestServerWithGroups(t, groups, lighthouse.NewHub())
+}
+
+// newMaintenanceTestServerWithGroups builds a maintenance server with explicit application routes and operator dependencies.
+func newMaintenanceTestServerWithGroups(t *testing.T, groups []web.RouteGroup, consoleHub *lighthouse.Hub) http.Handler {
+	t.Helper()
+	t.Setenv("APP_DIAG_TOKEN", "maintenance-test-token")
+	server := NewServer(
+		logger.NewSilentLogger(),
+		runtime.NewTimeouts(),
+		groups,
+		[]ReadinessCheck{},
+		consoleHub,
+		newTestMaintenanceState(t),
+		inspects.NewManager(),
+	)
+	adapter, err := server.bootstrap("")
+	require.NoError(t, err)
+	return adapter
+}
+
+// setTestMaintenance exercises the same authenticated endpoint used by generated commands.
+func setTestMaintenance(t *testing.T, server http.Handler, action string, wantStatus int) {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodPost, "/-/maintenance/"+action, nil)
+	request.RemoteAddr = "127.0.0.1:32100"
+	request.Header.Set("Authorization", "Bearer maintenance-test-token")
+	recorder := httptest.NewRecorder()
+	server.ServeHTTP(recorder, request)
+	if recorder.Code != wantStatus {
+		t.Fatalf("maintenance %s status = %d, want %d: %s", action, recorder.Code, wantStatus, recorder.Body.String())
+	}
+}
+
+// newTestMaintenanceState builds the HTTP template variant without weakening required production wiring.
+func newTestMaintenanceState(tb testing.TB) *maintenance.State {
+	tb.Helper()
+	tb.Setenv("APP_MAINTENANCE_DRIVER", "memory")
+	state, err := maintenance.NewState()
+	if err != nil {
+		tb.Fatalf("NewState() error = %v", err)
+	}
+	return state
+}

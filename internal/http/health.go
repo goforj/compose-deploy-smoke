@@ -1,0 +1,202 @@
+package http
+
+import (
+	"context"
+	"crypto/subtle"
+	"net/http"
+	"strings"
+	"time"
+
+	"example.com/mvpci/internal/runtime"
+	"goforj.dev/env/v3"
+	"goforj.dev/str/v3"
+	"goforj.dev/web"
+)
+
+var healthStatusOKJSON = []byte(`{"status":"ok"}`)
+
+// healthRoutes returns lightweight liveness/readiness probe routes.
+func (s *Server) healthRoutes() []web.RouteGroup {
+	return []web.RouteGroup{
+		web.NewRouteGroup(
+			"",
+			[]web.Route{
+				web.NewRoute(http.MethodGet, "/-/health", s.healthStatus),
+				web.NewRoute(http.MethodHead, "/-/health", s.healthStatus),
+				web.NewRoute(http.MethodGet, "/-/ready", s.readinessStatus),
+				web.NewRoute(http.MethodHead, "/-/ready", s.readinessStatus),
+			},
+		),
+	}
+}
+
+func (s *Server) healthStatus(r web.Context) error {
+	if r.Method() == http.MethodHead {
+		return r.NoContent(http.StatusOK)
+	}
+	// The hot health path returns a stable payload, so keep it allocation-light
+	// by reusing a precomputed JSON body instead of rebuilding a map each time.
+	return r.Blob(http.StatusOK, "application/json; charset=UTF-8", healthStatusOKJSON)
+}
+
+func (s *Server) readinessStatus(r web.Context) error {
+	detailed := s.diagnosticsAuthorized(r)
+	statusCode, payload := s.readinessResponse(r.Context(), detailed, detailed)
+	if r.Method() == http.MethodHead {
+		return r.NoContent(statusCode)
+	}
+	return r.JSON(statusCode, payload)
+}
+
+type readinessCheckResult struct {
+	Type   string `json:"type"`
+	Name   string `json:"name"`
+	Driver string `json:"driver,omitempty"`
+	Status string `json:"status"`
+	Error  string `json:"error,omitempty"`
+}
+
+func (s *Server) readinessResponse(ctx context.Context, includeChecks bool, includeErrors bool) (int, map[string]any) {
+	if len(s.readinessChecks) == 0 {
+		return s.readinessPayload(http.StatusOK, includeChecks, nil)
+	}
+
+	results := make([]readinessCheckResult, 0, len(s.readinessChecks))
+	hasFailures := false
+	for _, check := range s.readinessChecks {
+		checkType, checkName := splitReadinessCheckName(check.Name)
+		result := readinessCheckResult{
+			Type:   checkType,
+			Name:   checkName,
+			Status: "ok",
+		}
+		if includeChecks {
+			result.Driver = readinessCheckDriver(checkType, checkName)
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		err := check.Check(checkCtx)
+		cancel()
+		if err != nil {
+			result.Status = "failed"
+			if includeErrors {
+				result.Error = err.Error()
+			}
+			logEvent := s.logger.Error().
+				Err(err).
+				Any("check_type", checkType).
+				Any("check_name", checkName)
+			if driver := readinessCheckDriver(checkType, checkName); driver != "" {
+				logEvent = logEvent.Any("driver", driver)
+			}
+			logEvent.Msg("Readiness check failed")
+			hasFailures = true
+		}
+		results = append(results, result)
+	}
+
+	if hasFailures {
+		return s.readinessPayload(http.StatusServiceUnavailable, includeChecks, results)
+	}
+
+	return s.readinessPayload(http.StatusOK, includeChecks, results)
+}
+
+func splitReadinessCheckName(raw string) (string, string) {
+	kind, entity, ok := strings.Cut(strings.TrimSpace(raw), "_")
+	if !ok || kind == "" || entity == "" {
+		return "unknown", raw
+	}
+	return kind, entity
+}
+
+// diagnosticsAuthorized limits administrative diagnostics to the configured runtime.
+func (s *Server) diagnosticsAuthorized(r web.Context) bool {
+	if s.localApp != "" {
+		return false
+	}
+	token := strings.TrimSpace(env.Get("APP_DIAG_TOKEN", ""))
+	if token == "" {
+		return false
+	}
+	auth := strings.TrimSpace(r.Header("Authorization"))
+	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+		provided := strings.TrimSpace(auth[len("Bearer "):])
+		return subtle.ConstantTimeCompare([]byte(provided), []byte(token)) == 1
+	}
+	return false
+}
+
+// readinessPayload identifies the App that owns this handler.
+func (s *Server) readinessPayload(statusCode int, includeChecks bool, checks []readinessCheckResult) (int, map[string]any) {
+	status := "ready"
+	if statusCode != http.StatusOK {
+		status = "not_ready"
+	}
+	app := s.localApp
+	if app == "" {
+		app = runtime.CurrentApp().Name
+	}
+	payload := map[string]any{
+		"status": status,
+		"app":    app,
+	}
+	if includeChecks {
+		if checks == nil {
+			checks = []readinessCheckResult{}
+		}
+		payload["checks"] = checks
+	}
+	return statusCode, payload
+}
+
+// readinessCheckDriver resolves the configured driver for one readiness-check resource.
+func readinessCheckDriver(checkType string, checkName string) string {
+	switch str.Of(checkType).TrimSpace().ToLower().String() {
+	case "cache":
+		return cacheDriver(checkName)
+	case "db":
+		return dbDriver(checkName)
+	case "storage":
+		return storageDriver(checkName)
+	case "events":
+		return eventDriver(checkName)
+	default:
+		return ""
+	}
+}
+
+// cacheDriver resolves the configured driver for one Cache readiness check.
+func cacheDriver(name string) string {
+	key := "CACHE_DRIVER"
+	if !strings.EqualFold(strings.TrimSpace(name), "default") {
+		key = "CACHE_" + str.Of(name).TrimSpace().ToUpper().String() + "_DRIVER"
+	}
+	return strings.TrimSpace(env.Get(key, env.Get("CACHE_DRIVER", "memory")))
+}
+
+// dbDriver resolves the configured driver for one Database readiness check.
+func dbDriver(name string) string {
+	key := "DB_DRIVER"
+	if !strings.EqualFold(strings.TrimSpace(name), "default") {
+		key = "DB_" + str.Of(name).TrimSpace().ToUpper().String() + "_DRIVER"
+	}
+	return strings.TrimSpace(env.Get(key, env.Get("DB_DRIVER", "")))
+}
+
+// storageDriver resolves the configured driver for one Storage readiness check.
+func storageDriver(name string) string {
+	key := "STORAGE_DRIVER"
+	if !strings.EqualFold(strings.TrimSpace(name), "default") {
+		key = "STORAGE_" + str.Of(name).TrimSpace().ToUpper().String() + "_DRIVER"
+	}
+	return strings.TrimSpace(env.Get(key, env.Get("STORAGE_DRIVER", "local")))
+}
+
+// eventDriver resolves the configured driver for one Events readiness check.
+func eventDriver(name string) string {
+	key := "EVENTS_DRIVER"
+	if !strings.EqualFold(strings.TrimSpace(name), "default") {
+		key = "EVENTS_" + str.Of(name).TrimSpace().ToUpper().String() + "_DRIVER"
+	}
+	return strings.TrimSpace(env.Get(key, env.Get("EVENTS_DRIVER", "inproc")))
+}

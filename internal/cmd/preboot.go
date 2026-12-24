@@ -1,0 +1,142 @@
+package cmd
+
+import (
+	"errors"
+	"io"
+	"os"
+	"slices"
+	"strings"
+
+	"example.com/mvpci/internal/runtime"
+	"goforj.dev/cli/help"
+	"goforj.dev/command"
+	"goforj.dev/str/v3"
+)
+
+// CommandGroup supplies wired instances without inspecting registration tags.
+type CommandGroup interface{ CommandList() []command.Definition }
+
+// Parser binds commands on both sides of app startup.
+func Parser(root CommandGroup) *command.App {
+	a := command.New("app")
+	if globals, ok := root.(command.Definition); ok {
+		a.Root(globals)
+	}
+	a.Add(root.CommandList()...)
+	a.HelpFunc(func(w io.Writer, h command.Help) error {
+		if h.Name == h.Path {
+			h.Name = AppHelpName()
+			h.Path = h.Name
+		} else {
+			h.Path = AppHelpName() + strings.TrimPrefix(h.Path, "app")
+			h.Flags = slices.DeleteFunc(h.Flags, func(f command.Input) bool { return f.Name == "help" })
+		}
+		return help.FrameworkFormatter(w, h)
+	})
+	return a
+}
+
+// DispatchPrebootCommand avoids service startup for standalone commands.
+func DispatchPrebootCommand(args []string, root CommandGroup) (bool, error) {
+	if rootHelpRequested(args) {
+		return true, Parser(root).Run(runtime.CLIContext(), []string{"--help"})
+	}
+	if len(args) == 0 {
+		return false, nil
+	}
+	app := command.New("app")
+	var standalone []command.Definition
+	for _, c := range root.CommandList() {
+		if _, ok := c.(interface{ Preboot() }); ok {
+			standalone = append(standalone, c)
+		}
+	}
+	if len(standalone) == 0 {
+		return false, nil
+	}
+	app.Add(standalone...)
+	model, err := app.Describe()
+	if err != nil {
+		return true, err
+	}
+	for _, sub := range model.Commands {
+		if sub.Name != args[0] && !slices.Contains(sub.Aliases, args[0]) {
+			continue
+		}
+		app.HelpFunc(func(w io.Writer, h command.Help) error {
+			h.Path = h.Name
+			for i := range h.Flags {
+				if h.Flags[i].Name == "help" {
+					h.Flags[i].Help = "Show context-sensitive help."
+				}
+			}
+			help.PrintCommandHelp(w, &h)
+			return nil
+		})
+		if commandHelpRequested(args[1:]) {
+			args = []string{sub.Name, "--help"}
+		}
+		return true, UsageResult(app, args, app.Run(runtime.CLIContext(), args))
+	}
+	return false, nil
+}
+
+// rootHelpRequested keeps root app help available before dependency wiring starts.
+func rootHelpRequested(args []string) bool {
+	return len(args) == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help")
+}
+
+// AppHelpName qualifies generated app help only when the project has multiple app binaries.
+func AppHelpName() string {
+	name := str.Of(os.Getenv("APP_NAME")).TrimSpace().ToLower().String()
+	if name == "" {
+		name = "app"
+	}
+	appName := runtime.CurrentApp().Name
+	if appName == "" {
+		appName = "app"
+	}
+	if appName != "app" || os.Getenv("FORJ_MULTI_APP_HELP") == "1" || len(runtime.Apps) > 1 {
+		return name + " · " + appName
+	}
+	return name
+}
+
+// UsageResult retains the app's existing CLI exit policy and command examples.
+func UsageResult(app *command.App, args []string, err error) error {
+	var usage *command.UsageError
+	if !errors.As(err, &usage) {
+		return err
+	}
+	model, describeErr := app.Describe()
+	if describeErr != nil {
+		return usageFailure{usage.Err}
+	}
+	_, name, selected := strings.Cut(usage.Path, " ")
+	if !selected && len(args) > 0 {
+		name = args[0]
+	}
+	return usageFailure{help.CommandParseError(&model, name, usage.Err)}
+}
+
+// commandHelpRequested reports whether args request help for a standalone command.
+func commandHelpRequested(args []string) bool {
+	for _, arg := range args {
+		switch arg {
+		case "--":
+			return false
+		case "--help", "-h":
+			return true
+		}
+	}
+	return len(args) == 1 && args[0] == "help"
+}
+
+// usageFailure keeps the established app usage status for shell callers.
+type usageFailure struct{ error }
+
+// Unwrap exposes the original parser error to callers.
+func (e usageFailure) Unwrap() error { return e.error }
+
+// ExitCode preserves the status of malformed input.
+func (usageFailure) ExitCode() int { return 80 }

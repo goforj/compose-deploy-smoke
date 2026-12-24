@@ -1,0 +1,124 @@
+package maintenance
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"example.com/mvpci/internal/runtime"
+	"goforj.dev/command"
+	"goforj.dev/console"
+	"goforj.dev/env/v3"
+)
+
+const maintenanceControlTimeout = 5 * time.Second
+
+// EnableCmd places the selected App into maintenance mode without booting its dependency graph.
+type EnableCmd struct{}
+
+// Define declares CLI metadata for the maintenance enable command.
+func (c *EnableCmd) Define(cmd *command.Command) {
+	cmd.Name("maintenance:enable").Summary("Enable maintenance mode for this App")
+}
+
+// Preboot marks a command that can run before services are wired.
+func (*EnableCmd) Preboot() {}
+
+// NewEnableCmd creates a maintenance enable command.
+func NewEnableCmd() *EnableCmd {
+	return &EnableCmd{}
+}
+
+// Run asks the running HTTP process to enable maintenance mode.
+func (*EnableCmd) Run() error {
+	if err := requestTransition("enable"); err != nil {
+		return fmt.Errorf("enable maintenance mode: %w", err)
+	}
+	console.Success("Application is now in maintenance mode")
+	return nil
+}
+
+// DisableCmd returns the selected App to normal operation without booting its dependency graph.
+type DisableCmd struct{}
+
+// Define declares CLI metadata for the maintenance disable command.
+func (c *DisableCmd) Define(cmd *command.Command) {
+	cmd.Name("maintenance:disable").Summary("Disable maintenance mode for this App")
+}
+
+// Preboot marks a command that can run before services are wired.
+func (*DisableCmd) Preboot() {}
+
+// NewDisableCmd creates a maintenance disable command.
+func NewDisableCmd() *DisableCmd {
+	return &DisableCmd{}
+}
+
+// Run asks the running HTTP process to disable command-managed maintenance mode.
+func (*DisableCmd) Run() error {
+	if err := requestTransition("disable"); err != nil {
+		return fmt.Errorf("disable maintenance mode: %w", err)
+	}
+	console.Success("Application is now live")
+	return nil
+}
+
+// requestTransition sends control through the running process so the default memory backend remains useful.
+func requestTransition(action string) error {
+	endpoint, err := controlEndpoint(action)
+	if err != nil {
+		return err
+	}
+	token := strings.TrimSpace(env.Get("APP_DIAG_TOKEN", ""))
+	if token == "" {
+		return fmt.Errorf("APP_DIAG_TOKEN is required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), maintenanceControlTimeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
+	client := &http.Client{
+		Timeout: maintenanceControlTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode >= http.StatusOK && response.StatusCode < http.StatusMultipleChoices {
+		return nil
+	}
+	body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+	detail := strings.TrimSpace(string(body))
+	if detail == "" {
+		detail = response.Status
+	}
+	return fmt.Errorf("maintenance endpoint returned %s: %s", response.Status, detail)
+}
+
+// controlEndpoint keeps availability controls inside the selected App's network namespace.
+func controlEndpoint(action string) (string, error) {
+	port := runtime.HTTPPort()
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return "", fmt.Errorf("HTTP port %q must be between 1 and 65535", port)
+	}
+	base := &url.URL{
+		Scheme: "http",
+		Host:   net.JoinHostPort("127.0.0.1", port),
+		Path:   "/-/maintenance/" + action,
+	}
+	return base.String(), nil
+}

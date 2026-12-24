@@ -1,0 +1,41 @@
+package http
+
+import (
+	"context"
+
+	"goforj.dev/command"
+)
+
+// ServeCmd represents the command to start the HTTP server.
+type ServeCmd struct {
+	runtime *Runtime
+
+	// flags / args
+	Host string
+	Port string
+}
+
+// NewServeCmd creates a new instance of ServeCmd.
+func NewServeCmd(
+	runtime *Runtime,
+) *ServeCmd {
+	return &ServeCmd{
+		runtime: runtime,
+	}
+}
+
+// Define declares CLI metadata for this command.
+func (c *ServeCmd) Define(cmd *command.Command) {
+	cmd.Name("http:serve").Summary("Start the HTTP server")
+	cmd.Alias("api")
+	cmd.Flag(&c.Host).Help("Host or interface to bind to").Env("API_HTTP_HOST").Default("0.0.0.0")
+	cmd.Flag(&c.Port).Help("Port to listen on")
+}
+
+// Run executes the command.
+func (c *ServeCmd) Run(ctx context.Context) error {
+	return c.runtime.RunWithConfig(ctx, RuntimeConfig{
+		Host: c.Host,
+		Port: c.Port,
+	})
+}

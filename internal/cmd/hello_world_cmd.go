@@ -1,0 +1,30 @@
+package cmd
+
+import (
+	"example.com/mvpci/internal/logger"
+	"goforj.dev/command"
+)
+
+// HelloWorldCmd is a test command
+type HelloWorldCmd struct {
+	logger *logger.AppLogger
+}
+
+// Define declares CLI metadata for this command.
+func (c *HelloWorldCmd) Define(cmd *command.Command) {
+	cmd.Name("hello:world").Summary("Hello world command")
+}
+
+// NewHelloWorldCmd creates a new HelloWorldCmd
+func NewHelloWorldCmd(logger *logger.AppLogger) *HelloWorldCmd {
+	return &HelloWorldCmd{
+		logger: logger,
+	}
+}
+
+// Run executes the command.
+func (c *HelloWorldCmd) Run() error {
+	c.logger.Info().Msg("Hello world!")
+
+	return nil
+}

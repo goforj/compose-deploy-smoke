@@ -1,0 +1,43 @@
+package http
+
+import (
+	"encoding/json"
+	"os"
+
+	"example.com/mvpci/internal/logger"
+	"goforj.dev/command"
+	"goforj.dev/console"
+	"goforj.dev/web"
+)
+
+// RouteListCmd lists registered routes.
+type RouteListCmd struct {
+	JSON   bool
+	logger *logger.AppLogger
+	server *Server
+}
+
+// NewRouteListCmd creates a new RouteListCmd instance.
+func NewRouteListCmd(logger *logger.AppLogger, server *Server) *RouteListCmd {
+	return &RouteListCmd{logger: logger, server: server}
+}
+
+// Define declares CLI metadata for this command.
+func (c *RouteListCmd) Define(cmd *command.Command) {
+	cmd.Name("route:list").Summary("List HTTP routes")
+	cmd.Flag(&c.JSON).Help("Print route entries as JSON")
+}
+
+// Run executes the command to list all registered routes.
+func (c *RouteListCmd) Run() error {
+	entries := web.BuildRouteEntries(c.server.GetRoutes())
+	if c.JSON {
+		return json.NewEncoder(os.Stdout).Encode(entries)
+	}
+	table := web.RenderRouteTable(entries)
+	if !console.SupportsColor() {
+		table = console.StripANSI(table)
+	}
+	console.Println(table)
+	return nil
+}

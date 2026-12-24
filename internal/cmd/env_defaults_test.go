@@ -1,0 +1,695 @@
+package cmd
+
+import (
+	"encoding/base64"
+	"errors"
+	"fmt"
+	envpkg "goforj.dev/env/v3"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestConfigureTimezoneDefaultsToUTC verifies an unset runtime timezone has one deterministic interpretation.
+func TestConfigureTimezoneDefaultsToUTC(t *testing.T) {
+	original := time.Local
+	time.Local = time.FixedZone("previous", 3*60*60)
+	t.Cleanup(func() { time.Local = original })
+	t.Setenv("APP_TZ", "")
+	t.Setenv("TZ", "")
+
+	if err := ConfigureTimezone(); err != nil {
+		t.Fatalf("ConfigureTimezone() error = %v", err)
+	}
+	if time.Local != time.UTC {
+		t.Fatalf("time.Local = %s, want UTC", time.Local)
+	}
+	if got := os.Getenv("TZ"); got != "UTC" {
+		t.Fatalf("TZ = %q, want UTC", got)
+	}
+}
+
+// TestConfigureTimezonePrefersAppTimezone verifies the app setting controls Go and child processes.
+func TestConfigureTimezonePrefersAppTimezone(t *testing.T) {
+	original := time.Local
+	t.Cleanup(func() { time.Local = original })
+	t.Setenv("APP_TZ", "  America/Chicago  ")
+	t.Setenv("TZ", "UTC")
+	t.Setenv("CRON_TZ", "Asia/Tokyo")
+
+	if err := ConfigureTimezone(); err != nil {
+		t.Fatalf("ConfigureTimezone() error = %v", err)
+	}
+	if got := time.Local.String(); got != "America/Chicago" {
+		t.Fatalf("time.Local = %q, want America/Chicago", got)
+	}
+	if got := os.Getenv("TZ"); got != "America/Chicago" {
+		t.Fatalf("TZ = %q, want America/Chicago", got)
+	}
+}
+
+// TestConfigureTimezoneRejectsInvalidAppTimezone verifies invalid overrides are reported before any mutation.
+func TestConfigureTimezoneRejectsInvalidAppTimezone(t *testing.T) {
+	for _, zone := range []string{"Invalid/Timezone", ":"} {
+		t.Run(zone, func(t *testing.T) {
+			original := time.Local
+			t.Cleanup(func() { time.Local = original })
+			t.Setenv("APP_TZ", zone)
+			t.Setenv("TZ", "UTC")
+
+			if err := ConfigureTimezone(); err == nil || !strings.Contains(err.Error(), "from APP_TZ") {
+				t.Fatalf("ConfigureTimezone() error = %v, want APP_TZ context", err)
+			}
+			if time.Local != original || os.Getenv("TZ") != "UTC" {
+				t.Fatalf("invalid APP_TZ changed process timezone to %s with TZ=%q", time.Local, os.Getenv("TZ"))
+			}
+		})
+	}
+}
+
+// TestConfigureTimezoneLoadsTrimmedTZ verifies explicit IANA locations remain available for calendar behavior.
+func TestConfigureTimezoneLoadsTrimmedTZ(t *testing.T) {
+	original := time.Local
+	t.Cleanup(func() { time.Local = original })
+	t.Setenv("APP_TZ", "  ")
+	t.Setenv("TZ", "  :America/Chicago  ")
+
+	if err := ConfigureTimezone(); err != nil {
+		t.Fatalf("ConfigureTimezone() error = %v", err)
+	}
+	if got := time.Local.String(); got != "America/Chicago" {
+		t.Fatalf("time.Local = %q, want America/Chicago", got)
+	}
+	if got := os.Getenv("TZ"); got != ":America/Chicago" {
+		t.Fatalf("TZ = %q, want trimmed location", got)
+	}
+}
+
+// TestConfigureTimezoneLoadsAbsoluteTZFiles verifies native Unix zoneinfo paths remain supported.
+func TestConfigureTimezoneLoadsAbsoluteTZFiles(t *testing.T) {
+	data, err := os.ReadFile("/etc/localtime")
+	if os.IsNotExist(err) {
+		t.Skip("system zoneinfo file is unavailable")
+	}
+	if err != nil {
+		t.Fatalf("read system zoneinfo: %v", err)
+	}
+	copyPath := filepath.Join(t.TempDir(), "localtime")
+	if err := os.WriteFile(copyPath, data, 0o644); err != nil {
+		t.Fatalf("write zoneinfo copy: %v", err)
+	}
+
+	for _, test := range []struct {
+		name     string
+		timezone string
+		wantName string
+	}{
+		{name: "system localtime", timezone: "/etc/localtime", wantName: "Local"},
+		{name: "absolute copy", timezone: copyPath, wantName: copyPath},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			original := time.Local
+			t.Cleanup(func() { time.Local = original })
+			t.Setenv("APP_TZ", "")
+			t.Setenv("TZ", test.timezone)
+
+			if err := ConfigureTimezone(); err != nil {
+				t.Fatalf("ConfigureTimezone() error = %v", err)
+			}
+			if got := time.Local.String(); got != test.wantName {
+				t.Fatalf("time.Local = %q, want %q", got, test.wantName)
+			}
+			if got := os.Getenv("TZ"); got != test.timezone {
+				t.Fatalf("TZ = %q, want %q", got, test.timezone)
+			}
+		})
+	}
+}
+
+// TestConfigureTimezoneRejectsInvalidTZWithoutMutation verifies bad configuration fails before changing process state.
+func TestConfigureTimezoneRejectsInvalidTZWithoutMutation(t *testing.T) {
+	original := time.Local
+	previous := time.FixedZone("previous", 3*60*60)
+	time.Local = previous
+	t.Cleanup(func() { time.Local = original })
+	t.Setenv("APP_TZ", "")
+	t.Setenv("TZ", "  Invalid/Timezone  ")
+
+	err := ConfigureTimezone()
+	if err == nil {
+		t.Fatal("ConfigureTimezone() error = nil, want invalid timezone error")
+	}
+	if !strings.Contains(err.Error(), `load timezone "Invalid/Timezone"`) {
+		t.Fatalf("ConfigureTimezone() error = %q, want timezone context", err)
+	}
+	if time.Local != previous {
+		t.Fatalf("time.Local changed to %s after invalid timezone", time.Local)
+	}
+}
+
+// TestConfigureTimezoneRejectsMissingAbsoluteTZWithoutMutation verifies path errors do not change process state.
+func TestConfigureTimezoneRejectsMissingAbsoluteTZWithoutMutation(t *testing.T) {
+	original := time.Local
+	previous := time.FixedZone("previous", 3*60*60)
+	time.Local = previous
+	t.Cleanup(func() { time.Local = original })
+	missing := filepath.Join(t.TempDir(), "missing-zoneinfo")
+	t.Setenv("APP_TZ", "")
+	t.Setenv("TZ", missing)
+
+	err := ConfigureTimezone()
+	if err == nil {
+		t.Fatal("ConfigureTimezone() error = nil, want missing zoneinfo error")
+	}
+	if !strings.Contains(err.Error(), "read timezone data") {
+		t.Fatalf("ConfigureTimezone() error = %q, want read context", err)
+	}
+	if time.Local != previous {
+		t.Fatalf("time.Local changed to %s after missing zoneinfo", time.Local)
+	}
+}
+
+// TestConfigureTimezoneRejectsInvalidAbsoluteTZWithoutMutation verifies malformed TZif data fails before mutation.
+func TestConfigureTimezoneRejectsInvalidAbsoluteTZWithoutMutation(t *testing.T) {
+	original := time.Local
+	previous := time.FixedZone("previous", 3*60*60)
+	time.Local = previous
+	t.Cleanup(func() { time.Local = original })
+	path := filepath.Join(t.TempDir(), "invalid-zoneinfo")
+	if err := os.WriteFile(path, []byte("not TZif data"), 0o644); err != nil {
+		t.Fatalf("write invalid zoneinfo: %v", err)
+	}
+	t.Setenv("APP_TZ", "")
+	t.Setenv("TZ", path)
+
+	err := ConfigureTimezone()
+	if err == nil {
+		t.Fatal("ConfigureTimezone() error = nil, want malformed zoneinfo error")
+	}
+	if !strings.Contains(err.Error(), "parse timezone data") {
+		t.Fatalf("ConfigureTimezone() error = %q, want parse context", err)
+	}
+	if time.Local != previous {
+		t.Fatalf("time.Local changed to %s after malformed zoneinfo", time.Local)
+	}
+}
+
+// TestConfigureTimezoneRejectsEnvironmentFailureWithoutMutation verifies the location changes only after environment publication.
+func TestConfigureTimezoneRejectsEnvironmentFailureWithoutMutation(t *testing.T) {
+	original := time.Local
+	previous := time.FixedZone("previous", 3*60*60)
+	time.Local = previous
+	t.Cleanup(func() { time.Local = original })
+	t.Setenv("APP_TZ", "")
+	t.Setenv("TZ", "UTC")
+
+	err := configureTimezone(func(string, string) error { return errors.New("denied") })
+	if err == nil {
+		t.Fatal("configureTimezone() error = nil, want environment error")
+	}
+	if !strings.Contains(err.Error(), "set timezone environment: denied") {
+		t.Fatalf("configureTimezone() error = %q, want environment context", err)
+	}
+	if time.Local != previous {
+		t.Fatalf("time.Local changed to %s after environment failure", time.Local)
+	}
+}
+
+func TestApplyCompiledEnvDefaultsOnlySeedsUnsetKeys(t *testing.T) {
+	t.Setenv("FEATURE_B", "from-env")
+	CompiledEnvDefaultsBase64 = base64.StdEncoding.EncodeToString([]byte("FEATURE_A=true,FEATURE_B=from-build"))
+	t.Cleanup(func() { CompiledEnvDefaultsBase64 = "" })
+
+	if err := ApplyCompiledEnvDefaults(); err != nil {
+		t.Fatalf("ApplyCompiledEnvDefaults() error = %v", err)
+	}
+
+	if got := os.Getenv("FEATURE_A"); got != "true" {
+		t.Fatalf("expected FEATURE_A to be seeded, got %q", got)
+	}
+	if got := os.Getenv("FEATURE_B"); got != "from-env" {
+		t.Fatalf("expected FEATURE_B env value to win, got %q", got)
+	}
+}
+
+func TestApplyCompiledEnvDefaultsRejectsMalformedPayload(t *testing.T) {
+	CompiledEnvDefaultsBase64 = base64.StdEncoding.EncodeToString([]byte("BROKEN"))
+	t.Cleanup(func() { CompiledEnvDefaultsBase64 = "" })
+
+	if err := ApplyCompiledEnvDefaults(); err == nil {
+		t.Fatal("expected malformed compiled env defaults to fail")
+	}
+}
+
+func TestCompiledEnvDefaultsLayerWithEnvLoad(t *testing.T) {
+	if os.Getenv("GO_WANT_ENV_DEFAULTS_LAYER_HELPER") == "1" {
+		runEnvDefaultsLayerHelper()
+		return
+	}
+
+	dir := t.TempDir()
+	writeTestEnvFile(t, filepath.Join(dir, ".env"), strings.Join([]string{
+		"FEATURE_FROM_ENVFILE=from-envfile",
+		"FEATURE_COLLISION=from-envfile",
+	}, "\n")+"\n")
+
+	output := runEnvDefaultsHelperProcess(t, "TestCompiledEnvDefaultsLayerWithEnvLoad", dir, map[string]string{
+		"FEATURE_FROM_OS": "from-os",
+	})
+
+	got := parseEnvDefaultsOutput(t, output)
+	if got["FEATURE_FROM_BUILD"] != "from-build" {
+		t.Fatalf("expected FEATURE_FROM_BUILD to come from compiled defaults, got %q", got["FEATURE_FROM_BUILD"])
+	}
+	if got["FEATURE_FROM_ENVFILE"] != "from-envfile" {
+		t.Fatalf("expected FEATURE_FROM_ENVFILE to come from .env, got %q", got["FEATURE_FROM_ENVFILE"])
+	}
+	if got["FEATURE_FROM_OS"] != "from-os" {
+		t.Fatalf("expected FEATURE_FROM_OS to remain from OS env, got %q", got["FEATURE_FROM_OS"])
+	}
+	if got["FEATURE_COLLISION"] != "from-envfile" {
+		t.Fatalf("expected FEATURE_COLLISION default to yield to .env, got %q", got["FEATURE_COLLISION"])
+	}
+}
+
+func TestCompiledEnvDefaultsCanSeedAppEnvBeforeEnvLoad(t *testing.T) {
+	if os.Getenv("GO_WANT_ENV_DEFAULTS_APP_ENV_HELPER") == "1" {
+		runAppEnvDefaultsHelper()
+		return
+	}
+
+	dir := t.TempDir()
+	writeTestEnvFile(t, filepath.Join(dir, ".env"), "\n")
+	writeTestEnvFile(t, filepath.Join(dir, ".env.staging"), "APP_MARKER=from-staging\n")
+
+	output := runEnvDefaultsHelperProcess(t, "TestCompiledEnvDefaultsCanSeedAppEnvBeforeEnvLoad", dir, nil)
+	got := parseEnvDefaultsOutput(t, output)
+	if got["APP_ENV"] != "staging" {
+		t.Fatalf("expected APP_ENV to be seeded from compiled defaults, got %q", got["APP_ENV"])
+	}
+	if got["APP_MARKER"] != "from-staging" {
+		t.Fatalf("expected .env.staging to be selected, got %q", got["APP_MARKER"])
+	}
+}
+
+func TestCompiledEnvOverridesBeatEnvAndOS(t *testing.T) {
+	if os.Getenv("GO_WANT_ENV_OVERRIDES_LAYER_HELPER") == "1" {
+		runEnvOverridesLayerHelper()
+		return
+	}
+
+	dir := t.TempDir()
+	writeTestEnvFile(t, filepath.Join(dir, ".env"), strings.Join([]string{
+		"FEATURE_FROM_ENVFILE=from-envfile",
+		"FEATURE_COLLISION=from-envfile",
+	}, "\n")+"\n")
+
+	output := runEnvDefaultsHelperProcess(t, "TestCompiledEnvOverridesBeatEnvAndOS", dir, map[string]string{
+		"FEATURE_FROM_OS":   "from-os",
+		"FEATURE_COLLISION": "from-os",
+	})
+
+	got := parseEnvDefaultsOutput(t, output)
+	if got["FEATURE_FROM_BUILD"] != "from-build" {
+		t.Fatalf("expected FEATURE_FROM_BUILD to come from compiled overrides, got %q", got["FEATURE_FROM_BUILD"])
+	}
+	if got["FEATURE_FROM_ENVFILE"] != "from-build" {
+		t.Fatalf("expected FEATURE_FROM_ENVFILE to be overridden by compiled value, got %q", got["FEATURE_FROM_ENVFILE"])
+	}
+	if got["FEATURE_FROM_OS"] != "from-build" {
+		t.Fatalf("expected FEATURE_FROM_OS to be overridden by compiled value, got %q", got["FEATURE_FROM_OS"])
+	}
+	if got["FEATURE_COLLISION"] != "from-build" {
+		t.Fatalf("expected FEATURE_COLLISION to be overridden by compiled value, got %q", got["FEATURE_COLLISION"])
+	}
+}
+
+// TestInheritedEnvironmentOverridesDotenv verifies launched App processes retain inherited values after dotenv loading.
+func TestInheritedEnvironmentOverridesDotenv(t *testing.T) {
+	if os.Getenv("GO_WANT_HOST_ENV_OVERRIDES_HELPER") == "1" {
+		runHostEnvOverridesHelper()
+		return
+	}
+
+	dir := t.TempDir()
+	writeTestEnvFile(t, filepath.Join(dir, ".env"), "APP_ENV=local\nINHERITED_VALUE=from-dotenv\nDOTENV_ONLY=from-dotenv\nHOST_FALLBACK=from-base\n")
+	writeTestEnvFile(t, filepath.Join(dir, ".env.production"), "PROFILE_MARKER=production\n")
+	writeTestEnvFile(t, filepath.Join(dir, ".env.host"), "INHERITED_VALUE=from-host-fallback\nHOST_FALLBACK=from-host-fallback\n")
+	output := runEnvDefaultsHelperProcess(t, "TestInheritedEnvironmentOverridesDotenv", dir, map[string]string{
+		"APP_ENV":         "production",
+		"INHERITED_VALUE": "from-process",
+	})
+
+	got := parseEnvDefaultsOutput(t, output)
+	if got["APP_ENV"] != "production" || got["PROFILE_MARKER"] != "production" {
+		t.Fatalf("inherited production profile = APP_ENV:%q marker:%q", got["APP_ENV"], got["PROFILE_MARKER"])
+	}
+	if got["INHERITED_VALUE"] != "from-process" {
+		t.Fatalf("INHERITED_VALUE = %q, want inherited value", got["INHERITED_VALUE"])
+	}
+	if got["DOTENV_ONLY"] != "from-dotenv" {
+		t.Fatalf("DOTENV_ONLY = %q, want dotenv value", got["DOTENV_ONLY"])
+	}
+	wantFallback := "from-base"
+	if envpkg.IsHostEnvironment() || envpkg.IsDockerInDocker() {
+		wantFallback = "from-host-fallback"
+	}
+	if got["HOST_FALLBACK"] != wantFallback {
+		t.Fatalf("HOST_FALLBACK = %q, want %q", got["HOST_FALLBACK"], wantFallback)
+	}
+}
+
+func TestCompiledEnvOverridesCanForceAppEnvAcrossEnvLoad(t *testing.T) {
+	if os.Getenv("GO_WANT_ENV_OVERRIDES_APP_ENV_HELPER") == "1" {
+		runAppEnvOverrideHelper()
+		return
+	}
+
+	dir := t.TempDir()
+	writeTestEnvFile(t, filepath.Join(dir, ".env"), "APP_ENV=production\nAPP_MARKER=from-base\n")
+	writeTestEnvFile(t, filepath.Join(dir, ".env.staging"), "APP_MARKER=from-staging\n")
+	writeTestEnvFile(t, filepath.Join(dir, ".env.production"), "APP_MARKER=from-production\n")
+
+	output := runEnvDefaultsHelperProcess(t, "TestCompiledEnvOverridesCanForceAppEnvAcrossEnvLoad", dir, nil)
+	got := parseEnvDefaultsOutput(t, output)
+	if got["APP_ENV"] != "staging" {
+		t.Fatalf("expected APP_ENV override to persist after env.Load, got %q", got["APP_ENV"])
+	}
+	if got["APP_MARKER"] != "from-staging" {
+		t.Fatalf("expected .env.staging to be selected by APP_ENV override, got %q", got["APP_MARKER"])
+	}
+}
+
+func TestApplyAppEnvOverlayPromotesAnyAppPrefixedKey(t *testing.T) {
+	t.Setenv("FORJ_APP", "customer-portal")
+	t.Setenv("CUSTOMER_PORTAL_APP_URL", "http://localhost:3007")
+	t.Setenv("CUSTOMER_PORTAL_DB_AUTH_DATABASE", "customer_auth")
+	t.Setenv("CUSTOMER_PORTAL_FORJ_APP", "wrong")
+
+	if err := ApplyAppEnvOverlay(); err != nil {
+		t.Fatalf("ApplyAppEnvOverlay() error = %v", err)
+	}
+	if got := os.Getenv("APP_URL"); got != "http://localhost:3007" {
+		t.Fatalf("APP_URL = %q, want app overlay", got)
+	}
+	if got := os.Getenv("DB_AUTH_DATABASE"); got != "customer_auth" {
+		t.Fatalf("DB_AUTH_DATABASE = %q, want app overlay", got)
+	}
+	if got := os.Getenv("FORJ_APP"); got != "customer-portal" {
+		t.Fatalf("FORJ_APP = %q, want original app identity", got)
+	}
+}
+
+// TestLoadEnvPreservesAppResourceScopes keeps resource fallback independent from legacy App projection.
+func TestLoadEnvPreservesAppResourceScopes(t *testing.T) {
+	if os.Getenv("GO_WANT_APP_RESOURCE_SCOPES_HELPER") == "1" {
+		runAppResourceScopesHelper()
+		return
+	}
+
+	for _, appValue := range []string{"", "app-value"} {
+		t.Run(fmt.Sprintf("app-value=%q", appValue), func(t *testing.T) {
+			dir := t.TempDir()
+			values := map[string]string{
+				"FEATURE_BUSINESS_KEY":               "custom-base",
+				"SEARCH_BUSINESS_KEY":                "custom-base",
+				"SEARCH_CATALOG_BUSINESS_KEY":        "custom-named-base",
+				"FEATURE_CHECKOUT_BUSINESS_KEY":      "custom-named-base",
+				"NOTIFICATION_BUSINESS_KEY":          "custom-base",
+				"NOTIFICATION_CHECKOUT_BUSINESS_KEY": "custom-named-base",
+				"SMTP_PASSWORD":                      "smtp-base-secret",
+				"DB_PASSWORD":                        "db-base-secret",
+			}
+			for _, name := range []string{"", "CHECKOUT_"} {
+				for _, suffix := range []string{"DRIVER", "SUPPORTED_DRIVERS", "PATH", "DOCUMENT", "REFRESH_INTERVAL", "INITIALIZATION_TIMEOUT"} {
+					values["FEATURE_"+name+suffix] = "base-" + name + suffix
+				}
+			}
+			for _, name := range []string{"", "CHECKOUT_"} {
+				for _, suffix := range []string{"DRIVER", "SUPPORTED_DRIVERS", "WEBHOOK_URL", "WEBHOOK_FORMAT", "WEBHOOK_TIMEOUT", "WEBHOOK_BEARER_TOKEN", "WEBHOOK_ALLOW_PRIVATE"} {
+					values["NOTIFICATION_"+name+suffix] = "base-" + name + suffix
+				}
+			}
+			for _, name := range []string{"", "CATALOG_"} {
+				for _, suffix := range []string{"DRIVER", "PATH", "URL", "API_KEY", "PREFIX", "SUPPORTED_DRIVERS"} {
+					values["SEARCH_"+name+suffix] = "base-" + name + suffix
+				}
+			}
+			var lines []string
+			for key, value := range values {
+				overlay := appValue
+				if key == "SMTP_PASSWORD" || key == "DB_PASSWORD" {
+					overlay = ""
+				}
+				lines = append(lines, key+"="+value, "BILLING_"+key+"="+overlay)
+			}
+			writeTestEnvFile(t, filepath.Join(dir, ".env"), strings.Join(lines, "\n")+"\n")
+			output := runEnvDefaultsHelperProcess(t, "TestLoadEnvPreservesAppResourceScopes", dir, map[string]string{"FORJ_APP": "billing"})
+			got := parseEnvDefaultsOutput(t, output)
+			for key := range values {
+				want := appValue
+				if key == "SMTP_PASSWORD" || key == "DB_PASSWORD" {
+					want = ""
+				}
+				if overlay, ok := got["BILLING_"+key]; !ok || overlay != want {
+					t.Fatalf("BILLING_%s = %q (present %t), want %q", key, overlay, ok, want)
+				}
+				if value, ok := got[key]; !ok || value != want {
+					t.Fatalf("%s = %q (present %t), want %q", key, value, ok, want)
+				}
+			}
+		})
+	}
+}
+
+// runAppResourceScopesHelper isolates the actual file-backed startup path from other environment tests.
+func runAppResourceScopesHelper() {
+	if err := LoadEnv(); err != nil {
+		fmt.Printf("LOAD_ERROR=%v\n", err)
+		os.Exit(1)
+	}
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(key, "SEARCH_") || strings.HasPrefix(key, "BILLING_SEARCH_") || strings.HasPrefix(key, "FEATURE_") || strings.HasPrefix(key, "BILLING_FEATURE_") || strings.HasPrefix(key, "NOTIFICATION_") || strings.HasPrefix(key, "BILLING_NOTIFICATION_") || key == "SMTP_PASSWORD" || key == "DB_PASSWORD" || key == "BILLING_SMTP_PASSWORD" || key == "BILLING_DB_PASSWORD" {
+			fmt.Println(entry)
+		}
+	}
+	os.Exit(0)
+}
+
+func TestAppEnvOverlayCanSelectAppEnvFile(t *testing.T) {
+	if os.Getenv("GO_WANT_APP_ENV_HELPER") == "1" {
+		runAppEnvOverlayHelper()
+		return
+	}
+
+	dir := t.TempDir()
+	writeTestEnvFile(t, filepath.Join(dir, ".env"), strings.Join([]string{
+		"APP_ENV=local",
+		"MARKER=base",
+		"BILLING_APP_ENV=staging",
+		"BILLING_MARKER=app-base",
+		"BILLING_DB_URL=dotenv",
+	}, "\n")+"\n")
+	writeTestEnvFile(t, filepath.Join(dir, ".env.staging"), strings.Join([]string{
+		"MARKER=staging",
+		"BILLING_MARKER=app-staging",
+	}, "\n")+"\n")
+
+	output := runEnvDefaultsHelperProcess(t, "TestAppEnvOverlayCanSelectAppEnvFile", dir, map[string]string{
+		"FORJ_APP":       "billing",
+		"DB_URL":         "global",
+		"BILLING_DB_URL": "billing",
+	})
+	got := parseEnvDefaultsOutput(t, output)
+	if got["APP_ENV"] != "staging" {
+		t.Fatalf("expected APP_ENV to come from billing overlay, got %q", got["APP_ENV"])
+	}
+	if got["MARKER"] != "app-staging" {
+		t.Fatalf("expected app overlay to reapply after .env.staging, got %q", got["MARKER"])
+	}
+	if got["DB_URL"] != "billing" {
+		t.Fatalf("expected inherited billing overlay to beat base and dotenv values, got %q", got["DB_URL"])
+	}
+}
+
+func runEnvDefaultsLayerHelper() {
+	dir := os.Getenv("GO_WANT_ENV_DEFAULTS_DIR")
+	if err := os.Chdir(dir); err != nil {
+		fmt.Printf("CHDIR_ERROR=%v\n", err)
+		os.Exit(1)
+	}
+	CompiledEnvDefaultsBase64 = base64.StdEncoding.EncodeToString([]byte(strings.Join([]string{
+		"FEATURE_FROM_BUILD=from-build",
+		"FEATURE_FROM_ENVFILE=from-build",
+		"FEATURE_FROM_OS=from-build",
+		"FEATURE_COLLISION=from-build",
+	}, ",")))
+	if err := LoadEnv(); err != nil {
+		fmt.Printf("LOAD_ERROR=%v\n", err)
+		os.Exit(1)
+	}
+	printEnvDefaultsOutput("FEATURE_FROM_BUILD", "FEATURE_FROM_ENVFILE", "FEATURE_FROM_OS", "FEATURE_COLLISION")
+	os.Exit(0)
+}
+
+func runAppEnvDefaultsHelper() {
+	dir := os.Getenv("GO_WANT_ENV_DEFAULTS_DIR")
+	if err := os.Chdir(dir); err != nil {
+		fmt.Printf("CHDIR_ERROR=%v\n", err)
+		os.Exit(1)
+	}
+	CompiledEnvDefaultsBase64 = base64.StdEncoding.EncodeToString([]byte("APP_ENV=staging"))
+	if err := ApplyCompiledEnvDefaults(); err != nil {
+		fmt.Printf("APPLY_ERROR=%v\n", err)
+		os.Exit(1)
+	}
+	if err := LoadEnv(); err != nil {
+		fmt.Printf("LOAD_ERROR=%v\n", err)
+		os.Exit(1)
+	}
+	printEnvDefaultsOutput("APP_ENV", "APP_MARKER")
+	os.Exit(0)
+}
+
+func runEnvOverridesLayerHelper() {
+	dir := os.Getenv("GO_WANT_ENV_DEFAULTS_DIR")
+	if err := os.Chdir(dir); err != nil {
+		fmt.Printf("CHDIR_ERROR=%v\n", err)
+		os.Exit(1)
+	}
+	CompiledEnvOverridesBase64 = base64.StdEncoding.EncodeToString([]byte(strings.Join([]string{
+		"FEATURE_FROM_BUILD=from-build",
+		"FEATURE_FROM_ENVFILE=from-build",
+		"FEATURE_FROM_OS=from-build",
+		"FEATURE_COLLISION=from-build",
+	}, ",")))
+	if err := LoadEnv(); err != nil {
+		fmt.Printf("LOAD_ERROR=%v\n", err)
+		os.Exit(1)
+	}
+	printEnvDefaultsOutput("FEATURE_FROM_BUILD", "FEATURE_FROM_ENVFILE", "FEATURE_FROM_OS", "FEATURE_COLLISION")
+	os.Exit(0)
+}
+
+// runHostEnvOverridesHelper isolates process-wide environment loading from the parent test process.
+func runHostEnvOverridesHelper() {
+	dir := os.Getenv("GO_WANT_ENV_DEFAULTS_DIR")
+	if err := os.Chdir(dir); err != nil {
+		fmt.Printf("CHDIR_ERROR=%v\n", err)
+		os.Exit(1)
+	}
+	if err := LoadEnv(); err != nil {
+		fmt.Printf("LOAD_ERROR=%v\n", err)
+		os.Exit(1)
+	}
+	printEnvDefaultsOutput("APP_ENV", "PROFILE_MARKER", "INHERITED_VALUE", "DOTENV_ONLY", "HOST_FALLBACK")
+	os.Exit(0)
+}
+
+func runAppEnvOverrideHelper() {
+	dir := os.Getenv("GO_WANT_ENV_DEFAULTS_DIR")
+	if err := os.Chdir(dir); err != nil {
+		fmt.Printf("CHDIR_ERROR=%v\n", err)
+		os.Exit(1)
+	}
+	CompiledEnvOverridesBase64 = base64.StdEncoding.EncodeToString([]byte("APP_ENV=staging"))
+	if err := ApplyCompiledEnvOverrides(); err != nil {
+		fmt.Printf("APPLY_OVERRIDE_ERROR=%v\n", err)
+		os.Exit(1)
+	}
+	if err := LoadEnv(); err != nil {
+		fmt.Printf("LOAD_ERROR=%v\n", err)
+		os.Exit(1)
+	}
+	printEnvDefaultsOutput("APP_ENV", "APP_MARKER")
+	os.Exit(0)
+}
+
+func runAppEnvOverlayHelper() {
+	dir := os.Getenv("GO_WANT_ENV_DEFAULTS_DIR")
+	if err := os.Chdir(dir); err != nil {
+		fmt.Printf("CHDIR_ERROR=%v\n", err)
+		os.Exit(1)
+	}
+	if err := LoadEnv(); err != nil {
+		fmt.Printf("LOAD_ERROR=%v\n", err)
+		os.Exit(1)
+	}
+	printEnvDefaultsOutput("APP_ENV", "MARKER", "DB_URL", "BILLING_DB_URL")
+	os.Exit(0)
+}
+
+// runEnvDefaultsHelperProcess starts in the fixture directory so package initialization cannot load the rendered project's .env first.
+func runEnvDefaultsHelperProcess(t *testing.T, testName string, dir string, extraEnv map[string]string) string {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^"+testName+"$")
+	cmd.Dir = dir
+	baseEnv := os.Environ()
+	filtered := make([]string, 0, len(baseEnv)+1)
+	for _, entry := range baseEnv {
+		key, _, _ := strings.Cut(entry, "=")
+		if key == "APP_ENV" || testName == "TestLoadEnvPreservesAppResourceScopes" && (strings.HasPrefix(key, "SEARCH_") || strings.HasPrefix(key, "BILLING_SEARCH_") || strings.HasPrefix(key, "FEATURE_") || strings.HasPrefix(key, "NOTIFICATION_") || strings.HasPrefix(key, "BILLING_") || key == "SMTP_PASSWORD" || key == "DB_PASSWORD") {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	cmd.Env = append(filtered, "GO_WANT_ENV_DEFAULTS_DIR="+dir)
+	switch testName {
+	case "TestCompiledEnvDefaultsLayerWithEnvLoad":
+		cmd.Env = append(cmd.Env, "GO_WANT_ENV_DEFAULTS_LAYER_HELPER=1")
+	case "TestCompiledEnvDefaultsCanSeedAppEnvBeforeEnvLoad":
+		cmd.Env = append(cmd.Env, "GO_WANT_ENV_DEFAULTS_APP_ENV_HELPER=1")
+	case "TestCompiledEnvOverridesBeatEnvAndOS":
+		cmd.Env = append(cmd.Env, "GO_WANT_ENV_OVERRIDES_LAYER_HELPER=1")
+	case "TestCompiledEnvOverridesCanForceAppEnvAcrossEnvLoad":
+		cmd.Env = append(cmd.Env, "GO_WANT_ENV_OVERRIDES_APP_ENV_HELPER=1")
+	case "TestInheritedEnvironmentOverridesDotenv":
+		cmd.Env = append(cmd.Env, "GO_WANT_HOST_ENV_OVERRIDES_HELPER=1")
+	case "TestLoadEnvPreservesAppResourceScopes":
+		cmd.Env = append(cmd.Env, "GO_WANT_APP_RESOURCE_SCOPES_HELPER=1")
+	case "TestAppEnvOverlayCanSelectAppEnvFile":
+		cmd.Env = append(cmd.Env, "GO_WANT_APP_ENV_HELPER=1")
+	}
+	for key, value := range extraEnv {
+		cmd.Env = append(cmd.Env, key+"="+value)
+	}
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("helper process failed: %v\n%s", err, output)
+	}
+	return string(output)
+}
+
+func writeTestEnvFile(t *testing.T, path string, contents string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func parseEnvDefaultsOutput(t *testing.T, raw string) map[string]string {
+	t.Helper()
+	got := make(map[string]string)
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			t.Fatalf("unexpected helper output line %q", line)
+		}
+		got[key] = value
+	}
+	return got
+}
+
+func printEnvDefaultsOutput(keys ...string) {
+	for _, key := range keys {
+		fmt.Printf("%s=%s\n", key, os.Getenv(key))
+	}
+}

@@ -1,0 +1,32 @@
+package hello
+
+import (
+	"example.com/mvpci/internal/logger"
+	"goforj.dev/web"
+	"net/http"
+)
+
+// Controller is a struct that represents the hello controller
+type Controller struct {
+	logger *logger.AppLogger
+}
+
+// NewController creates a new hello controller
+func NewController(logger *logger.AppLogger) *Controller {
+	return &Controller{
+		logger: logger,
+	}
+}
+
+// Routes returns the routes for the controller
+func (c *Controller) Routes() []web.Route {
+	return []web.Route{
+		web.NewRoute(http.MethodGet, "/hello", c.Hello),
+	}
+}
+
+// Hello is a sample controller method
+func (c *Controller) Hello(r web.Context) error {
+	c.logger.Info().Msg("Hello from hello controller")
+	return r.Text(http.StatusOK, "Hello, World!")
+}

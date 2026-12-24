@@ -1,0 +1,27 @@
+project_name: mvpci
+module_name: example.com/mvpci
+updated_at: 2026-12-24 12:01:22 CST
+dev:
+  pre: []
+  down: []
+  auto_migrate: false
+  down_on_exit: true
+  sound_on_watch_error: true
+  wire_paths:
+    - app/wire
+  apps:
+    app:
+      build:
+        exec: forj build -o ./bin/app
+        watch: [.go, .env, .env.*]
+        ignore: [forj, _data, wire_gen.go, .git, .hg, .svn, .idea, .vscode, .settings, node_modules]
+        root: .
+        postpone: true
+      run:
+        exec: ./bin/app
+render:
+  components: [web_api, docker]
+  starter_kit: none
+  help_format: framework
+  agent_guidance: none
+  goforj_version: 0.25.0

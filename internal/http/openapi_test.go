@@ -1,0 +1,314 @@
+package http
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"example.com/mvpci/internal/inspects"
+	"example.com/mvpci/internal/logger"
+	"example.com/mvpci/internal/runtime"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// TestOpenAPIUIAndSpecRoutes verifies the default App serves its artifact and the embedded API reference.
+func TestOpenAPIUIAndSpecRoutes(t *testing.T) {
+	t.Setenv("API_OPENAPI_ENABLED", "true")
+	t.Setenv("FORJ_APP", "app")
+	t.Setenv("OPENAPI_SPEC_PATH", "")
+
+	root := t.TempDir()
+	writeOpenAPITestSpec(t, filepath.Join(root, "build", "openapi.json"), `{"openapi":"3.0.3","paths":{"/default-app":{}}}`)
+	writeOpenAPITestSpec(t, filepath.Join(root, "build", "customer-portal", "openapi.json"), `{"openapi":"3.0.3","paths":{"/wrong-app":{}}}`)
+	useOpenAPITestWorkingDirectory(t, root)
+	e := bootstrapOpenAPITestServer(t)
+
+	for _, path := range []string{"/openapi", "/openapi/", "/swagger", "/swagger/"} {
+		t.Run(path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusOK, rec.Code)
+			assert.Contains(t, rec.Body.String(), `src="/openapi/assets/reference.js"`)
+			assert.Contains(t, rec.Body.String(), `href="/openapi/doc.json"`)
+		})
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/openapi/doc.json", nil)
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.JSONEq(t, `{"openapi":"3.0.3","paths":{"/default-app":{}}}`, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), "/wrong-app")
+}
+
+// TestOpenAPISpecUsesAppDefaultPath verifies an additional app cannot silently serve the default app document.
+func TestOpenAPISpecUsesAppDefaultPath(t *testing.T) {
+	t.Setenv("API_OPENAPI_ENABLED", "true")
+	t.Setenv("FORJ_APP", "customer-portal")
+	t.Setenv("OPENAPI_SPEC_PATH", "")
+
+	root := t.TempDir()
+	writeOpenAPITestSpec(t, filepath.Join(root, "build", "openapi.json"), `{"openapi":"3.0.3","paths":{"/wrong-default":{}}}`)
+	writeOpenAPITestSpec(t, filepath.Join(root, "build", "customer-portal", "openapi.json"), `{"openapi":"3.0.3","paths":{"/target":{}}}`)
+	useOpenAPITestWorkingDirectory(t, root)
+	e := bootstrapOpenAPITestServer(t)
+
+	req := httptest.NewRequest(http.MethodGet, "/openapi/doc.json", nil)
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.JSONEq(t, `{"openapi":"3.0.3","paths":{"/target":{}}}`, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), "/wrong-default")
+}
+
+// TestOpenAPIEmbeddedSpecPrecedence verifies deployed binaries prefer their own contract and honor an explicit override.
+func TestOpenAPIEmbeddedSpecPrecedence(t *testing.T) {
+	t.Setenv("FORJ_APP", "app")
+	t.Setenv("API_OPENAPI_ENABLED", "true")
+	previous := EmbeddedOpenAPI
+	t.Cleanup(func() { EmbeddedOpenAPI = previous })
+	EmbeddedOpenAPI = []byte(`{"paths":{"/compiled":{}}}`)
+	root := t.TempDir()
+	useOpenAPITestWorkingDirectory(t, root)
+	writeOpenAPITestSpec(t, filepath.Join(root, "build", "openapi.json"), `{"paths":{"/stale":{}}}`)
+	override := filepath.Join(root, "custom.json")
+	writeOpenAPITestSpec(t, override, `{"paths":{"/override":{}}}`)
+	e := bootstrapOpenAPITestServer(t)
+	for _, test := range []struct {
+		path   string
+		status int
+		marker string
+	}{
+		{"", http.StatusOK, "/compiled"},
+		{override, http.StatusOK, "/override"},
+		{filepath.Join(root, "missing.json"), http.StatusNotFound, "OpenAPI document is missing"},
+	} {
+		t.Setenv("OPENAPI_SPEC_PATH", test.path)
+		for _, route := range []string{"/openapi/doc.json", "/swagger/doc.json"} {
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, route, nil))
+			require.Equal(t, test.status, rec.Code)
+			assert.Contains(t, rec.Body.String(), test.marker)
+		}
+	}
+}
+
+// TestOpenAPISpecPreservesPathOverride verifies an explicit artifact path wins over every App-derived default.
+func TestOpenAPISpecPreservesPathOverride(t *testing.T) {
+	t.Setenv("API_OPENAPI_ENABLED", "true")
+	t.Setenv("FORJ_APP", "customer-portal")
+
+	root := t.TempDir()
+	overridePath := filepath.Join(root, "custom", "selected-openapi.json")
+	t.Setenv("OPENAPI_SPEC_PATH", overridePath)
+	writeOpenAPITestSpec(t, filepath.Join(root, "build", "openapi.json"), `{"openapi":"3.0.3","paths":{"/wrong-default":{}}}`)
+	writeOpenAPITestSpec(t, filepath.Join(root, "build", "customer-portal", "openapi.json"), `{"openapi":"3.0.3","paths":{"/wrong-selected":{}}}`)
+	writeOpenAPITestSpec(t, overridePath, `{"openapi":"3.0.3","paths":{"/override":{}}}`)
+	useOpenAPITestWorkingDirectory(t, root)
+	e := bootstrapOpenAPITestServer(t)
+
+	req := httptest.NewRequest(http.MethodGet, "/openapi/doc.json", nil)
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.JSONEq(t, `{"openapi":"3.0.3","paths":{"/override":{}}}`, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), "/wrong-default")
+	assert.NotContains(t, rec.Body.String(), "/wrong-selected")
+}
+
+// TestOpenAPISpecMissingDoesNotFallBack verifies a stale default artifact cannot masquerade as the selected app document.
+func TestOpenAPISpecMissingDoesNotFallBack(t *testing.T) {
+	t.Setenv("API_OPENAPI_ENABLED", "true")
+	t.Setenv("FORJ_APP", "customer-portal")
+	t.Setenv("OPENAPI_SPEC_PATH", "")
+
+	root := t.TempDir()
+	writeOpenAPITestSpec(t, filepath.Join(root, "build", "openapi.json"), `{"openapi":"3.0.3","paths":{"/wrong-default":{}}}`)
+	useOpenAPITestWorkingDirectory(t, root)
+	e := bootstrapOpenAPITestServer(t)
+
+	req := httptest.NewRequest(http.MethodGet, "/openapi/doc.json", nil)
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusNotFound, rec.Code)
+	assert.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+	assert.JSONEq(t, `{
+		"error":"OpenAPI document is missing",
+		"app":"customer-portal",
+		"path":"build/customer-portal/openapi.json",
+		"hint":"Run \"forj customer-portal build:api-index\" before opening the API reference."
+	}`, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), "/wrong-default")
+}
+
+// TestOpenAPISpecRejectsUnsafeImplicitAppPath verifies FORJ_APP cannot become an undocumented filesystem-path override.
+func TestOpenAPISpecRejectsUnsafeImplicitAppPath(t *testing.T) {
+	t.Setenv("API_OPENAPI_ENABLED", "true")
+	t.Setenv("FORJ_APP", "../customer-portal")
+	t.Setenv("OPENAPI_SPEC_PATH", "")
+
+	root := t.TempDir()
+	writeOpenAPITestSpec(t, filepath.Join(root, "build", "openapi.json"), `{"openapi":"3.0.3","paths":{"/default-app":{}}}`)
+	writeOpenAPITestSpec(t, filepath.Join(root, "customer-portal", "openapi.json"), `{"openapi":"3.0.3","paths":{"/escaped":{}}}`)
+	useOpenAPITestWorkingDirectory(t, root)
+	e := bootstrapOpenAPITestServer(t)
+
+	req := httptest.NewRequest(http.MethodGet, "/openapi/doc.json", nil)
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.JSONEq(t, `{"openapi":"3.0.3","paths":{"/default-app":{}}}`, rec.Body.String())
+	assert.NotContains(t, rec.Body.String(), "/escaped")
+}
+
+// TestOpenAPIRoutesDisabledByEnv verifies the current opt-out hides both the UI and its document endpoint.
+func TestOpenAPIRoutesDisabledByEnv(t *testing.T) {
+	t.Setenv("API_OPENAPI_ENABLED", "false")
+
+	e := bootstrapOpenAPITestServer(t)
+
+	for _, path := range []string{"/openapi", "/openapi/", "/openapi/doc.json", "/openapi/assets/reference.js", "/swagger", "/swagger/", "/swagger/doc.json"} {
+		t.Run(path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			rec := httptest.NewRecorder()
+			e.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusNotFound, rec.Code)
+		})
+	}
+}
+
+// TestOpenAPIRoutesRespectsLegacyEnvWhenNewEnvMissing verifies old projects retain their documented opt-out.
+func TestOpenAPIRoutesRespectsLegacyEnvWhenNewEnvMissing(t *testing.T) {
+	unsetOpenAPITestEnv(t, "API_OPENAPI_ENABLED")
+	unsetOpenAPITestEnv(t, "API_SWAGGER_ENABLED")
+	t.Setenv("SWAGGER_ENABLED", "false")
+
+	e := bootstrapOpenAPITestServer(t)
+
+	req := httptest.NewRequest(http.MethodGet, "/openapi", nil)
+	rec := httptest.NewRecorder()
+	e.ServeHTTP(rec, req)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+}
+
+// TestOpenAPIFlagPrecedence preserves legacy opt-outs when a newer flag is empty or malformed.
+func TestOpenAPIFlagPrecedence(t *testing.T) {
+	for _, tc := range []struct {
+		name, legacy, api, current string
+		enabled                    bool
+	}{
+		{"empty defaults to enabled", "", "", "", true},
+		{"malformed legacy flag disables docs", "invalid", "", "", false},
+		{"malformed overrides inherit", "off", "invalid", "invalid", false},
+		{"API flag overrides legacy", "off", "on", "", true},
+		{"current flag overrides API", "on", "on", "false", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("SWAGGER_ENABLED", tc.legacy)
+			t.Setenv("API_SWAGGER_ENABLED", tc.api)
+			t.Setenv("API_OPENAPI_ENABLED", tc.current)
+			assert.Equal(t, tc.enabled, len((&Server{}).openapiRoutes()) > 0)
+		})
+	}
+}
+
+// bootstrapOpenAPITestServer centralizes framework setup so route assertions stay focused on OpenAPI behavior.
+func bootstrapOpenAPITestServer(t *testing.T) http.Handler {
+	t.Helper()
+	s := NewServer(logger.NewSilentLogger(), runtime.NewTimeouts(), nil, []ReadinessCheck{}, nil, newTestMaintenanceState(t), inspects.NewManager())
+	e, err := s.bootstrap("")
+	require.NoError(t, err)
+	return e
+}
+
+// writeOpenAPITestSpec keeps competing App fixtures explicit in tests that guard against cross-App fallback.
+func writeOpenAPITestSpec(t *testing.T, path string, body string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
+}
+
+// useOpenAPITestWorkingDirectory makes relative build artifacts behave exactly as they do in a launched project.
+func useOpenAPITestWorkingDirectory(t *testing.T, root string) {
+	t.Helper()
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(root))
+	t.Cleanup(func() {
+		require.NoError(t, os.Chdir(wd))
+	})
+}
+
+// unsetOpenAPITestEnv preserves absence semantics needed to exercise the legacy fallback branch.
+func unsetOpenAPITestEnv(t *testing.T, name string) {
+	t.Helper()
+	value, exists := os.LookupEnv(name)
+	require.NoError(t, os.Unsetenv(name))
+	t.Cleanup(func() {
+		if exists {
+			require.NoError(t, os.Setenv(name, value))
+			return
+		}
+		require.NoError(t, os.Unsetenv(name))
+	})
+}
+
+// TestOpenAPIEnvironmentPrecedence preserves old opt-outs while giving the canonical setting priority.
+func TestOpenAPIEnvironmentPrecedence(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		canonical string
+		previous  string
+		legacy    string
+		enabled   bool
+	}{
+		{name: "default", enabled: true},
+		{name: "canonical disables", canonical: "false", previous: "true", legacy: "true"},
+		{name: "canonical enables", canonical: "true", previous: "false", legacy: "false", enabled: true},
+		{name: "previous disables", previous: "false", legacy: "true"},
+		{name: "previous enables", previous: "true", legacy: "false", enabled: true},
+		{name: "legacy disables", legacy: "false"},
+		{name: "zero disables", canonical: "0"},
+		{name: "off disables", canonical: "off"},
+		{name: "blank inherits", canonical: " ", previous: "false"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("API_OPENAPI_ENABLED", test.canonical)
+			t.Setenv("API_SWAGGER_ENABLED", test.previous)
+			t.Setenv("SWAGGER_ENABLED", test.legacy)
+			e := bootstrapOpenAPITestServer(t)
+			for _, path := range []string{"/openapi", "/openapi/", "/swagger", "/swagger/"} {
+				rec := httptest.NewRecorder()
+				e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+				want := http.StatusNotFound
+				if test.enabled {
+					want = http.StatusOK
+				}
+				assert.Equal(t, want, rec.Code, path)
+			}
+		})
+	}
+}
+
+// TestOpenAPILegacySpecURLPreservesAppSelection keeps bookmarked document URLs scoped to the active App.
+func TestOpenAPILegacySpecURLPreservesAppSelection(t *testing.T) {
+	t.Setenv("API_OPENAPI_ENABLED", "true")
+	t.Setenv("FORJ_APP", "customer-portal")
+	t.Setenv("OPENAPI_SPEC_PATH", "")
+	root := t.TempDir()
+	writeOpenAPITestSpec(t, filepath.Join(root, "build", "openapi.json"), `{"openapi":"3.0.3","paths":{"/wrong-app":{}}}`)
+	writeOpenAPITestSpec(t, filepath.Join(root, "build", "customer-portal", "openapi.json"), `{"openapi":"3.0.3","paths":{"/selected":{}}}`)
+	useOpenAPITestWorkingDirectory(t, root)
+	e := bootstrapOpenAPITestServer(t)
+	for _, path := range []string{"/openapi/doc.json", "/swagger/doc.json"} {
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Body.String(), "/selected")
+		assert.NotContains(t, rec.Body.String(), "/wrong-app")
+	}
+}

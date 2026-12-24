@@ -1,0 +1,292 @@
+package http
+
+import (
+	"bytes"
+	"errors"
+	"example.com/mvpci/internal/logger"
+	"example.com/mvpci/internal/runtime"
+	"github.com/stretchr/testify/assert"
+	"goforj.dev/lighthouse"
+	"goforj.dev/web"
+	"goforj.dev/web/middleware"
+	"goforj.dev/web/webtest"
+	"net/http"
+	"testing"
+	"time"
+)
+
+func TestHTTPListenAddress(t *testing.T) {
+	assert.Equal(t, ":3000", httpListenAddress("0.0.0.0", "3000"))
+	assert.Equal(t, ":3000", httpListenAddress("::", "3000"))
+	assert.Equal(t, "127.0.0.1:3000", httpListenAddress("127.0.0.1", "3000"))
+	assert.Equal(t, "[::1]:3000", httpListenAddress("::1", "3000"))
+}
+
+func TestPluralizeHTTPRoutes(t *testing.T) {
+	assert.Equal(t, "route", pluralizeHTTPRoutes(1))
+	assert.Equal(t, "routes", pluralizeHTTPRoutes(0))
+	assert.Equal(t, "routes", pluralizeHTTPRoutes(2))
+}
+
+func TestLogSuppressesAuthenticatedDevReadinessProbe(t *testing.T) {
+	t.Setenv("GOFORJ_DEV_READINESS_TOKEN", "test-readiness-token")
+	ctx := webtest.NewContext(nil, nil, "/-/health", nil)
+	ctx.Request().Header.Set("X-GoForj-Dev-Readiness", "test-readiness-token")
+	assert.True(t, isGoForjDevReadinessProbe(ctx))
+
+	server := &Server{httpAccessLogs: true}
+	assert.NoError(t, server.Log(ctx, middleware.RequestLoggerValues{
+		URI:    "/-/health",
+		Method: "GET",
+		Status: 200,
+	}))
+
+	ctx.Request().Header.Set("X-GoForj-Dev-Readiness", "untrusted-token")
+	assert.False(t, isGoForjDevReadinessProbe(ctx))
+}
+
+// TestLighthouseAgentLogOwnership keeps only handled 401 responses out of both request logs.
+func TestLighthouseAgentLogOwnership(t *testing.T) {
+	t.Setenv("APP_LOG_DEDUPE_ENABLED", "false")
+	appLogger := logger.NewAppLogger()
+	var entries []logger.LogEntry
+	appLogger.AddSink(func(entry logger.LogEntry) { entries = append(entries, entry) })
+	s := &Server{logger: appLogger.WithComponent("HTTP"), httpAccessLogs: true}
+	const route = "/lighthouse/ws/agent"
+	r := webtest.NewContext(nil, nil, route, nil)
+	values := middleware.RequestLoggerValues{Method: http.MethodGet, URI: route, Status: http.StatusUnauthorized}
+	assert.NoError(t, s.Log(r, values))
+	s.recordHTTPErrorResponse(r, values.Status, nil)
+	assert.Len(t, entries, 2)
+
+	r.Set("goforj.lighthouse.agentAuthRejected", true)
+	entries = nil
+	assert.NoError(t, s.Log(r, values))
+	s.recordHTTPErrorResponse(r, values.Status, nil)
+	assert.Empty(t, entries)
+
+	s.logger.LighthouseAuthWarning()
+	appLogger.WithComponent("Jobs").LighthouseAuthWarning()
+	assert.Len(t, entries, 1)
+	if len(entries) == 1 {
+		assert.Contains(t, entries[0].Message, "LIGHTHOUSE_SECRET")
+	}
+	values.Status = http.StatusInternalServerError
+	assert.NoError(t, s.Log(r, values))
+	s.recordHTTPErrorResponse(r, values.Status, nil)
+	assert.Len(t, entries, 3)
+}
+
+// TestSuppressRoutineSPAAccessLog verifies only successful registered SPA routes are quiet by default.
+func TestSuppressRoutineSPAAccessLog(t *testing.T) {
+	spas := []Spa{
+		{baseUri: "/*"},
+		{baseUri: "/admin/*"},
+	}
+	tests := []struct {
+		name   string
+		route  string
+		values middleware.RequestLoggerValues
+		spas   []Spa
+		want   bool
+	}{
+		{name: "successful SPA asset", route: "/*", values: middleware.RequestLoggerValues{Method: http.MethodGet, Status: http.StatusOK}, want: true},
+		{name: "successful additional SPA asset", route: "/admin/*", values: middleware.RequestLoggerValues{Method: http.MethodGet, Status: http.StatusOK}, want: true},
+		{name: "cached SPA asset", route: "/*", values: middleware.RequestLoggerValues{Method: http.MethodGet, Status: http.StatusNotModified}, want: true},
+		{name: "failed SPA asset", route: "/*", values: middleware.RequestLoggerValues{Method: http.MethodGet, Status: http.StatusNotFound}, want: false},
+		{name: "SPA handler error", route: "/*", values: middleware.RequestLoggerValues{Method: http.MethodGet, Status: http.StatusOK, Error: errors.New("delivery failed")}, want: false},
+		{name: "application request", route: "/api/v1/reports", values: middleware.RequestLoggerValues{Method: http.MethodGet, Status: http.StatusOK}, want: false},
+		{name: "no registered SPAs", route: "/*", values: middleware.RequestLoggerValues{Method: http.MethodGet, Status: http.StatusOK}, spas: []Spa{}, want: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			registered := spas
+			if test.spas != nil {
+				registered = test.spas
+			}
+			server := Server{spas: registered}
+			assert.Equal(t, test.want, server.suppressRoutineSPAAccessLog(test.route, test.values))
+		})
+	}
+}
+
+// BenchmarkSuppressRoutineSPAAccessLog guards registered-route and ordinary request checks against allocations.
+func BenchmarkSuppressRoutineSPAAccessLog(b *testing.B) {
+	spas := []Spa{
+		{baseUri: "/*"},
+	}
+	server := Server{spas: spas, consoleHub: lighthouse.NewHub()}
+	values := middleware.RequestLoggerValues{Method: http.MethodGet, Status: http.StatusOK}
+	for _, benchmark := range []struct {
+		name  string
+		route string
+		want  bool
+	}{
+		{name: "application_request", route: "/api/v1/reports"},
+		{name: "SPA_request", route: "/*", want: true},
+		{name: "Lighthouse_asset", route: "/lighthouse/assets/*", want: true},
+	} {
+		b.Run(benchmark.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := server.suppressRoutineSPAAccessLog(benchmark.route, values); got != benchmark.want {
+					b.Fatalf("suppressRoutineSPAAccessLog() = %t, want %t", got, benchmark.want)
+				}
+			}
+		})
+	}
+}
+
+// TestLighthouseAssetAccessLogs covers Apps that serve Lighthouse without an App SPA.
+func TestLighthouseAssetAccessLogs(t *testing.T) {
+	t.Setenv("APP_LOG_DEDUPE_ENABLED", "false")
+	appLogger := logger.NewAppLogger()
+	count := 0
+	appLogger.AddSink(func(logger.LogEntry) { count++ })
+	server := Server{logger: appLogger, httpAccessLogs: true, consoleHub: lighthouse.NewHub()}
+	const route = "/lighthouse/assets/*"
+	asset := webtest.NewContext(nil, nil, route, nil)
+	values := middleware.RequestLoggerValues{URI: "/lighthouse/assets/index.js?v=1", Method: http.MethodGet, Status: http.StatusOK}
+	assert.NoError(t, server.Log(asset, values))
+	assert.Zero(t, count)
+	assert.True(t, server.suppressRoutineSPAAccessLog(route, middleware.RequestLoggerValues{Method: http.MethodHead, Status: http.StatusNotModified}))
+	assert.False(t, server.suppressRoutineSPAAccessLog(route, middleware.RequestLoggerValues{Method: http.MethodPost, Status: http.StatusOK}))
+	assert.False(t, server.suppressRoutineSPAAccessLog(route, middleware.RequestLoggerValues{Method: http.MethodGet, Status: http.StatusFound}))
+	assert.False(t, server.suppressRoutineSPAAccessLog(route, middleware.RequestLoggerValues{Method: http.MethodGet, Status: http.StatusOK, Error: errors.New("delivery failed")}))
+	for _, path := range []string{"/lighthouse", "/lighthouse/api/agents", "/lighthouse/auth/dev/:code", "/assets/*"} {
+		assert.False(t, server.suppressRoutineSPAAccessLog(path, values), path)
+	}
+	values.Status = http.StatusNotFound
+	assert.NoError(t, server.Log(asset, values))
+	assert.Equal(t, 1, count)
+	values.Status = http.StatusOK
+	server.spaAccessLogs = true
+	assert.NoError(t, server.Log(asset, values))
+	assert.Equal(t, 2, count)
+	server.consoleHub = nil
+	assert.False(t, server.suppressRoutineSPAAccessLog(route, values))
+}
+
+// TestLogSuppressesOnlySuccessfulSPATraffic verifies env policy does not hide SPA failures or application requests.
+func TestLogSuppressesOnlySuccessfulSPATraffic(t *testing.T) {
+	t.Setenv("APP_LOG_FORMAT", "json")
+	t.Setenv("APP_LOG_DEDUPE_ENABLED", "false")
+	entries := make([]logger.LogEntry, 0, 2)
+	appLogger := logger.NewAppLogger()
+	appLogger.AddSink(func(entry logger.LogEntry) {
+		entries = append(entries, entry)
+	})
+	server := &Server{logger: appLogger, httpAccessLogs: true}
+	spaContext := webtest.NewContext(nil, nil, "/assets/*", nil)
+	appContext := webtest.NewContext(nil, nil, "/api/v1/reports", nil)
+	server.spas = []Spa{
+		{baseUri: "/assets/*"},
+	}
+
+	assert.NoError(t, server.Log(spaContext, middleware.RequestLoggerValues{
+		URI: "/assets/app.js", Method: http.MethodGet, Status: http.StatusOK, Latency: time.Millisecond,
+	}))
+	assert.Empty(t, entries)
+
+	assert.NoError(t, server.Log(spaContext, middleware.RequestLoggerValues{
+		URI: "/assets/missing.js", Method: http.MethodGet, Status: http.StatusNotFound, Latency: time.Millisecond,
+	}))
+	assert.NoError(t, server.Log(appContext, middleware.RequestLoggerValues{
+		URI: "/api/v1/reports", Method: http.MethodGet, Status: http.StatusOK, Latency: time.Millisecond,
+	}))
+	assert.Len(t, entries, 2)
+
+	server.spaAccessLogs = true
+	assert.NoError(t, server.Log(spaContext, middleware.RequestLoggerValues{
+		URI: "/assets/app.js", Method: http.MethodGet, Status: http.StatusOK, Latency: time.Millisecond,
+	}))
+	assert.Len(t, entries, 3)
+}
+
+func TestResetPooledCaptureBufferRetainsSmallBuffers(t *testing.T) {
+	var buf bytes.Buffer
+	buf.Grow(4 * 1024)
+	_, err := buf.Write(bytes.Repeat([]byte("a"), 1024))
+	assert.NoError(t, err)
+
+	before := buf.Cap()
+	resetPooledCaptureBuffer(&buf, pooledCaptureBufferMaxRetain)
+
+	assert.Zero(t, buf.Len())
+	assert.Equal(t, before, buf.Cap())
+}
+
+func TestResetPooledCaptureBufferDropsOversizedBuffers(t *testing.T) {
+	var buf bytes.Buffer
+	buf.Grow(pooledCaptureBufferMaxRetain + 1024)
+	_, err := buf.Write(bytes.Repeat([]byte("a"), pooledCaptureBufferMaxRetain+512))
+	assert.NoError(t, err)
+
+	resetPooledCaptureBuffer(&buf, pooledCaptureBufferMaxRetain)
+
+	assert.Zero(t, buf.Len())
+	assert.Zero(t, buf.Cap())
+}
+
+func TestMayContainSensitiveJSONInspectField(t *testing.T) {
+	assert.False(t, mayContainSensitiveJSONInspectField([]byte(`{"status":"ok"}`)))
+	assert.True(t, mayContainSensitiveJSONInspectField([]byte(`{"Password":"secret"}`)))
+	assert.True(t, mayContainSensitiveJSONInspectField([]byte(`{"auth_token":"abc"}`)))
+}
+
+func TestMayContainSensitiveFormInspectField(t *testing.T) {
+	assert.False(t, mayContainSensitiveFormInspectField([]byte("status=ok")))
+	assert.True(t, mayContainSensitiveFormInspectField([]byte("Password=secret")))
+	assert.True(t, mayContainSensitiveFormInspectField([]byte("auth_token=abc")))
+}
+
+func TestHTTPBodyForInspectFastPathJSON(t *testing.T) {
+	got, ok := httpBodyForInspectFastPath("application/json; charset=utf-8", []byte(`{"status":"ok"}`), true, 1024)
+	assert.True(t, ok)
+	assert.Equal(t, `{"status":"ok"}`, got)
+}
+
+func TestHTTPBodyForInspectFastPathForm(t *testing.T) {
+	got, ok := httpBodyForInspectFastPath("application/x-www-form-urlencoded", []byte("status=ok"), true, 1024)
+	assert.True(t, ok)
+	assert.Equal(t, "status=ok", got)
+}
+
+func TestSourceContextMiddlewareSetsAdapterSourceName(t *testing.T) {
+	server := &Server{}
+	ctx := webtest.NewContext(nil, nil, "/-/health", nil)
+	handler := server.sourceContextMiddleware(runtime.SourceHTTP)(func(r web.Context) error {
+		assert.Equal(t, runtime.SourceHTTP, runtime.SourceFromContext(r.Context()))
+		return nil
+	})
+
+	assert.NoError(t, handler(ctx))
+	assert.Equal(t, runtime.SourceHTTP.String(), ctx.AppSourceName())
+}
+
+// TestHTTPBodyForInspectFastPathText preserves plain-text trimming and truncation without content-type normalization.
+func TestHTTPBodyForInspectFastPathText(t *testing.T) {
+	for _, contentType := range []string{"text/plain", "text/plain; charset=UTF-8", "text/plain; charset=utf-8"} {
+		for _, redact := range []bool{false, true} {
+			for _, item := range []struct {
+				body  string
+				limit int
+				want  string
+			}{
+				{" Hello ", 1024, "Hello"},
+				{"\u2003Hello\u2003", 1024, "Hello"},
+				{"\u2003", 1024, ""},
+				{"Hello", 3, "Hel\n...[truncated]"},
+				{`{"password":"plain-text"}`, 1024, `{"password":"plain-text"}`},
+			} {
+				got, ok := httpBodyForInspectFastPath(contentType, []byte(item.body), redact, item.limit)
+				if !ok || got != item.want {
+					t.Fatalf("plain text (%q, redact=%t) = %q, %t; want %q", contentType, redact, got, ok, item.want)
+				}
+			}
+		}
+	}
+	if _, ok := httpBodyForInspectFastPath("text/plain; profile=application/json", []byte(`{"password":"secret"}`), true, 1024); ok {
+		t.Fatal("unrecognized content type bypassed the existing redaction path")
+	}
+}

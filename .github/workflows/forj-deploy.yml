@@ -1,0 +1,83 @@
+concurrency:
+  cancel-in-progress: false
+  group: forj-production
+jobs:
+  deploy:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+        ref: refs/heads/main
+    - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+      with:
+        go-version: 1.27.0
+        cache: false
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        repository: goforj/goforj
+        ref: c75df54630bdaac889a5c930d32fbb2e3cd28bc9
+        path: framework
+        persist-credentials: false
+    - name: Build the PR CLI and prepare loopback SSH on the disposable runner
+      run: |
+        set -eu
+        mv framework "$RUNNER_TEMP/framework"
+        (cd "$RUNNER_TEMP/framework" && go build -o "$RUNNER_TEMP/forj" ./cmd/forj)
+        echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+        test "$(id -un)" = runner
+        mkdir -p -m 700 ~/.ssh
+        ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519
+        ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/host_key"
+        printf '[127.0.0.1]:22222 %s\n' "$(cat "$RUNNER_TEMP/host_key.pub")" >> ~/.ssh/known_hosts
+        sudo mkdir -p /run/sshd
+        sudo /usr/sbin/sshd -f /dev/null -p 22222 -h "$RUNNER_TEMP/host_key" -o ListenAddress=127.0.0.1 -o PasswordAuthentication=no -o AllowUsers=runner -o AuthorizedKeysFile=.ssh/id_ed25519.pub -o PidFile=/run/forj-lab.pid
+        ssh -o BatchMode=yes -p 22222 runner@127.0.0.1 docker compose version
+    - env:
+        FORJ_DOMAIN: ''
+        FORJ_HOST: runner@127.0.0.1:22222
+        FORJ_PRODUCTION_ENV: APP_ENV=production
+        FORJ_REVISION: ${{ github.event.workflow_run.head_sha }}
+      name: Deploy production
+      run: |+
+        set -eu
+        : "${FORJ_HOST:?Set the production FORJ_HOST variable}"
+        : "${FORJ_REVISION:?Missing revision}"
+        : "${FORJ_PRODUCTION_ENV:?Set the production FORJ_PRODUCTION_ENV secret}"
+        umask 077
+        test ! -L deploy
+        test ! -L deploy/production
+        mkdir -p deploy/production
+        test ! -L deploy/production/.env
+        test ! -e deploy/production/.env
+        trap 'unlink deploy/production/.env' EXIT
+        printf '%s\n' "$FORJ_PRODUCTION_ENV" > deploy/production/.env
+        unset FORJ_PRODUCTION_ENV
+        args=(--host "$FORJ_HOST" --revision "$FORJ_REVISION" --json)
+        if [ -n "${FORJ_DOMAIN:-}" ]; then args+=(--domain "$FORJ_DOMAIN"); fi
+        forj deploy "${args[@]}"
+
+      shell: bash
+    - name: Verify the deployed API and cleanup
+      run: |
+        set -eu
+        test ! -e deploy/production/.env
+        test "$(git rev-parse HEAD)" = "${{ github.event.workflow_run.head_sha }}"
+        git diff --exit-code
+        address=$(docker port mvpci-production-app-1 3000/tcp | head -1)
+        curl -fsS "http://$address/-/ready" | grep ready
+        curl -fsS "http://$address/api/v1/hello" | grep 'Hello, World!'
+        docker compose -f deploy/production/compose.yaml down -v
+    timeout-minutes: 15
+name: Deploy production
+'on':
+  workflow_run:
+    branches:
+    - main
+    types:
+    - completed
+    workflows:
+    - CI
+permissions:
+  contents: read
