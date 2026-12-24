@@ -17,7 +17,7 @@ jobs:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
         repository: goforj/goforj
-        ref: c75df54630bdaac889a5c930d32fbb2e3cd28bc9
+        ref: ba098426cc2c333d36204f5e77834e634ece826f
         path: framework
         persist-credentials: false
     - name: Build the PR CLI and prepare loopback SSH on the disposable runner
