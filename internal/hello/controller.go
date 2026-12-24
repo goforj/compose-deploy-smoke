@@ -28,5 +28,5 @@ func (c *Controller) Routes() []web.Route {
 // Hello is a sample controller method
 func (c *Controller) Hello(r web.Context) error {
 	c.logger.Info().Msg("Hello from hello controller")
-	return r.Text(http.StatusOK, "Hello, World!")
+	return r.Text(http.StatusOK, "Hello from the live webhook!")
 }
