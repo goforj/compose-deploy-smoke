@@ -27,13 +27,14 @@ jobs:
         (cd "$RUNNER_TEMP/framework" && go build -o "$RUNNER_TEMP/forj" ./cmd/forj)
         echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
         test "$(id -un)" = runner
-        mkdir -p -m 700 ~/.ssh
+        mkdir -p ~/.ssh
+        chmod 700 ~/.ssh
         ssh-keygen -q -t ed25519 -N '' -f ~/.ssh/id_ed25519
         ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/host_key"
         printf '[127.0.0.1]:22222 %s\n' "$(cat "$RUNNER_TEMP/host_key.pub")" >> ~/.ssh/known_hosts
         sudo mkdir -p /run/sshd
-        sudo /usr/sbin/sshd -f /dev/null -p 22222 -h "$RUNNER_TEMP/host_key" -o ListenAddress=127.0.0.1 -o PasswordAuthentication=no -o AllowUsers=runner -o AuthorizedKeysFile=.ssh/id_ed25519.pub -o PidFile=/run/forj-lab.pid
-        ssh -o BatchMode=yes -p 22222 runner@127.0.0.1 docker compose version
+        sudo /usr/sbin/sshd -f /dev/null -o UsePAM=yes -o KbdInteractiveAuthentication=no -p 22222 -h "$RUNNER_TEMP/host_key" -o ListenAddress=127.0.0.1 -o PasswordAuthentication=no -o AllowUsers=runner -o AuthorizedKeysFile="$HOME/.ssh/id_ed25519.pub" -o PidFile=/run/forj-lab.pid
+        ssh -i ~/.ssh/id_ed25519 -o BatchMode=yes -p 22222 runner@127.0.0.1 docker compose version
     - env:
         FORJ_DOMAIN: ''
         FORJ_HOST: runner@127.0.0.1:22222
